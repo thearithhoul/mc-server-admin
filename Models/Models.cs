@@ -16,6 +16,7 @@ public sealed class AdminOptions
     public string AdminPassword { get; set; } = "changeme123";
     public int SessionTimeoutHours { get; set; } = 12;
     public int MaxModUploadMb { get; set; } = 100;
+    public int MaxWorldUploadMb { get; set; } = 1024;
 }
 
 public sealed record LoginRequest(string Username, string Password);
@@ -61,7 +62,8 @@ public sealed record DashboardSummaryResponse(
     long BackupsSizeBytes,
     long? DiskFreeBytes,
     long? DiskTotalBytes,
-    List<string> Warnings);
+    List<string> Warnings,
+    List<ModInfo> ActiveMods);
 
 public sealed record PropertiesDocumentResponse(
     Dictionary<string, string> Properties,
@@ -184,7 +186,42 @@ public sealed record ModInfo(
     string DisplayName,
     bool Enabled,
     long SizeBytes,
+    DateTimeOffset LastModified,
+    string? ModId = null,
+    string? Version = null,
+    string? Loader = null);
+
+public sealed record WorldInfo(
+    string Name,
+    bool IsActive,
+    bool HasLevelDat,
+    bool HasNether,
+    bool HasEnd,
+    bool HasSessionLock,
+    long SizeBytes,
     DateTimeOffset LastModified);
+
+public sealed record WorldsListResponse(
+    string ActiveLevelName,
+    List<WorldInfo> Worlds,
+    int MaxWorldUploadMb);
+
+public sealed record WorldUploadInitResponse(
+    string UploadId,
+    int ChunkSizeBytes,
+    int MaxWorldUploadMb);
+
+public sealed record WorldUploadCompleteRequest(
+    string FileName,
+    string? WorldName = null,
+    bool Activate = true,
+    bool BackupExisting = true);
+
+public sealed record WorldUploadResponse(
+    WorldInfo World,
+    string? BackupFileName,
+    bool Activated,
+    string Message);
 
 public sealed record ConfigFileInfo(
     string RelativePath,

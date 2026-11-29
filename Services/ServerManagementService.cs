@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
@@ -28,10 +29,37 @@ public sealed partial class ServerManagementService
         "banned-ips.json"
     ];
 
+    private static readonly HashSet<string> ReservedServerDirectories = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "mods",
+        "config",
+        "libraries",
+        "logs",
+        "backups",
+        "scripts",
+        "systemd",
+        "crash-reports",
+        "defaultconfigs",
+        "versions",
+        "cache",
+        "plugins",
+        "datapacks",
+        "resourcepacks",
+        "shaderpacks",
+        ".fabric",
+        ".mixin.out"
+    };
+
+    private const int DefaultWorldChunkSizeBytes = 32 * 1024 * 1024; // 32 MB (safe under Cloudflare 100 MB limit)
+
     private readonly MinecraftPathService _paths;
     private readonly ServerConfigService _config;
     private readonly RconClientService _rcon;
     private readonly object _playersLock = new();
+    private readonly ConcurrentDictionary<string, ModMetadataCacheEntry> _modMetaCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly string _worldUploadTempDir = Path.Combine(Path.GetTempPath(), "mc-admin-world-uploads");
+
+    private sealed record ModMetadataCacheEntry(long Length, DateTime LastWriteUtc, string? DisplayName, string? ModId, string? Version, string? Loader);
 
     public ServerManagementService(
         MinecraftPathService paths,
@@ -284,7 +312,7 @@ public sealed partial class ServerManagementService
 
     // ==================== MODS ====================
 
-    public List<ModInfo> ListMods()
+    public List<ModInfo> ListMods(string? statusFilter = null)
     {
         var modsDir = _paths.ResolveSafePath("mods");
         if (!Directory.Exists(modsDir))
@@ -299,17 +327,18 @@ public sealed partial class ServerManagementService
             if (!isEnabled && !isDisabled)
                 continue;
 
-            var info = new FileInfo(file);
-            var displayName = isDisabled ? name[..^".jar.disabled".Length] : name[..^".jar".Length];
-            result.Add(new ModInfo(
-                name,
-                displayName,
-                isEnabled,
-                info.Length,
-                new DateTimeOffset(info.LastWriteTimeUtc, TimeSpan.Zero)));
+            if (string.Equals(statusFilter, "enabled", StringComparison.OrdinalIgnoreCase) && !isEnabled)
+                continue;
+            if (string.Equals(statusFilter, "disabled", StringComparison.OrdinalIgnoreCase) && !isDisabled)
+                continue;
+
+            result.Add(BuildModInfo(file, name, isEnabled));
         }
 
-        return result.OrderBy(m => m.DisplayName, StringComparer.OrdinalIgnoreCase).ToList();
+        return result
+            .OrderByDescending(m => m.Enabled)
+            .ThenBy(m => m.DisplayName, StringComparer.OrdinalIgnoreCase)
+            .ToList();
     }
 
     public ModInfo ToggleMod(string fileName)
@@ -334,11 +363,10 @@ public sealed partial class ServerManagementService
 
         var targetPath = _paths.ResolveSafeChild("mods", targetName);
         File.Move(currentPath, targetPath, overwrite: true);
+        _modMetaCache.TryRemove(currentPath, out _);
 
-        var info = new FileInfo(targetPath);
         var enabled = targetName.EndsWith(".jar", StringComparison.OrdinalIgnoreCase);
-        var displayName = enabled ? targetName[..^".jar".Length] : targetName[..^".jar.disabled".Length];
-        return new ModInfo(targetName, displayName, enabled, info.Length, new DateTimeOffset(info.LastWriteTimeUtc, TimeSpan.Zero));
+        return BuildModInfo(targetPath, targetName, enabled);
     }
 
     public async Task<ModInfo> UploadModAsync(IFormFile file, int maxSizeMb, CancellationToken ct)
@@ -353,7 +381,7 @@ public sealed partial class ServerManagementService
         if (string.IsNullOrWhiteSpace(fileName) || !fileName.EndsWith(".jar", StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("Only .jar mod files are allowed.");
 
-        // Verify ZIP/JAR magic bytes (PK\x03\x04)
+        // Verify ZIP/JAR magic bytes (PK)
         var header = new byte[4];
         await using (var checkStream = file.OpenReadStream())
         {
@@ -371,13 +399,75 @@ public sealed partial class ServerManagementService
             await file.CopyToAsync(outStream, ct);
         }
 
-        var info = new FileInfo(targetPath);
-        return new ModInfo(
-            fileName,
-            fileName[..^".jar".Length],
-            true,
-            info.Length,
-            new DateTimeOffset(info.LastWriteTimeUtc, TimeSpan.Zero));
+        _modMetaCache.TryRemove(targetPath, out _);
+        return BuildModInfo(targetPath, fileName, true);
+    }
+
+    public async Task<List<ModInfo>> UploadModPackZipAsync(IFormFile file, int maxSizeMb, CancellationToken ct)
+    {
+        if (file is null || file.Length == 0)
+            throw new ArgumentException("Uploaded archive is empty.");
+
+        if (file.Length > (long)maxSizeMb * 1024 * 1024)
+            throw new ArgumentException($"Mod pack archive exceeds maximum allowed size of {maxSizeMb} MB.");
+
+        var archiveName = Path.GetFileName(file.FileName);
+        if (string.IsNullOrWhiteSpace(archiveName) || !archiveName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("Only .zip mod pack archives are allowed.");
+
+        var tempZip = Path.Combine(Path.GetTempPath(), $"mc-modpack-{Guid.NewGuid():N}.zip");
+        try
+        {
+            await using (var fs = File.Create(tempZip))
+            {
+                await file.CopyToAsync(fs, ct);
+            }
+
+            if (!HasZipMagicBytes(tempZip))
+                throw new ArgumentException("Invalid .zip file (missing ZIP archive header).");
+
+            var modsDir = _paths.ResolveSafePath("mods");
+            Directory.CreateDirectory(modsDir);
+
+            var installed = new List<ModInfo>();
+            await Task.Run(() =>
+            {
+                using var archive = ZipFile.OpenRead(tempZip);
+                foreach (var entry in archive.Entries)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (string.IsNullOrEmpty(entry.Name))
+                        continue;
+
+                    var normalized = entry.FullName.Replace('\\', '/');
+                    if (normalized.StartsWith("__MACOSX/", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    if (!entry.Name.EndsWith(".jar", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    var safeFileName = Path.GetFileName(entry.Name);
+                    var targetPath = _paths.ResolveSafeChild("mods", safeFileName);
+                    using (var src = entry.Open())
+                    using (var dst = File.Create(targetPath))
+                    {
+                        src.CopyTo(dst);
+                    }
+
+                    _modMetaCache.TryRemove(targetPath, out _);
+                    installed.Add(BuildModInfo(targetPath, safeFileName, true));
+                }
+            }, ct);
+
+            if (installed.Count == 0)
+                throw new ArgumentException("No .jar mod files were found inside the uploaded .zip archive.");
+
+            return installed.OrderBy(m => m.DisplayName, StringComparer.OrdinalIgnoreCase).ToList();
+        }
+        finally
+        {
+            try { if (File.Exists(tempZip)) File.Delete(tempZip); } catch { /* ignore */ }
+        }
     }
 
     public void DeleteMod(string fileName)
@@ -393,6 +483,652 @@ public sealed partial class ServerManagementService
             throw new FileNotFoundException("Mod file not found.", fileName);
 
         File.Delete(path);
+        _modMetaCache.TryRemove(path, out _);
+    }
+
+    private ModInfo BuildModInfo(string filePath, string fileName, bool enabled)
+    {
+        var info = new FileInfo(filePath);
+        var fallbackName = enabled
+            ? fileName[..^".jar".Length]
+            : fileName[..^".jar.disabled".Length];
+
+        var meta = ReadModJarMetadataCached(filePath, info.Length, info.LastWriteTimeUtc);
+        var displayName = !string.IsNullOrWhiteSpace(meta.DisplayName) ? meta.DisplayName : fallbackName;
+
+        return new ModInfo(
+            fileName,
+            displayName,
+            enabled,
+            info.Length,
+            new DateTimeOffset(info.LastWriteTimeUtc, TimeSpan.Zero),
+            meta.ModId,
+            meta.Version,
+            meta.Loader);
+    }
+
+    private ModMetadataCacheEntry ReadModJarMetadataCached(string filePath, long length, DateTime lastWriteUtc)
+    {
+        if (_modMetaCache.TryGetValue(filePath, out var cached) &&
+            cached.Length == length &&
+            cached.LastWriteUtc == lastWriteUtc)
+        {
+            return cached;
+        }
+
+        var parsed = ParseModJarMetadata(filePath, length, lastWriteUtc);
+        _modMetaCache[filePath] = parsed;
+        return parsed;
+    }
+
+    private static ModMetadataCacheEntry ParseModJarMetadata(string filePath, long length, DateTime lastWriteUtc)
+    {
+        string? displayName = null;
+        string? modId = null;
+        string? version = null;
+        string? loader = null;
+
+        try
+        {
+            using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var archive = new ZipArchive(fs, ZipArchiveMode.Read, leaveOpen: false);
+
+            var neoToml = archive.GetEntry("META-INF/neoforge.mods.toml");
+            var forgeToml = neoToml ?? archive.GetEntry("META-INF/mods.toml");
+            if (forgeToml is not null)
+            {
+                loader = neoToml is not null ? "NeoForge" : "Forge";
+                using var reader = new StreamReader(forgeToml.Open(), Encoding.UTF8);
+                var toml = reader.ReadToEnd();
+                (displayName, modId, version) = ParseModsToml(toml);
+
+                if (string.Equals(version, "${file.jarVersion}", StringComparison.OrdinalIgnoreCase))
+                {
+                    version = ReadManifestImplementationVersion(archive);
+                }
+            }
+            else
+            {
+                var fabricJson = archive.GetEntry("fabric.mod.json");
+                if (fabricJson is not null)
+                {
+                    loader = "Fabric";
+                    using var reader = new StreamReader(fabricJson.Open(), Encoding.UTF8);
+                    using var doc = JsonDocument.Parse(reader.ReadToEnd());
+                    var root = doc.RootElement;
+                    if (root.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String)
+                        displayName = n.GetString();
+                    if (root.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String)
+                        modId = id.GetString();
+                    if (root.TryGetProperty("version", out var v) && v.ValueKind == JsonValueKind.String)
+                        version = v.GetString();
+                }
+            }
+        }
+        catch
+        {
+            // Ignore malformed or non-standard jars; fall back to filename
+        }
+
+        return new ModMetadataCacheEntry(length, lastWriteUtc, displayName, modId, version, loader);
+    }
+
+    private static (string? DisplayName, string? ModId, string? Version) ParseModsToml(string toml)
+    {
+        string? displayName = null;
+        string? modId = null;
+        string? version = null;
+        bool inModsSection = false;
+
+        using var reader = new StringReader(toml);
+        string? rawLine;
+        while ((rawLine = reader.ReadLine()) is not null)
+        {
+            var line = rawLine.Trim();
+            if (line.Length == 0 || line.StartsWith('#'))
+                continue;
+
+            if (line.StartsWith("[[mods]]", StringComparison.OrdinalIgnoreCase))
+            {
+                if (inModsSection && (modId is not null || displayName is not null))
+                    break;
+                inModsSection = true;
+                continue;
+            }
+
+            if (inModsSection && line.StartsWith('['))
+            {
+                // Left the first [[mods]] block (e.g., [[dependencies...]])
+                break;
+            }
+
+            if (!inModsSection)
+                continue;
+
+            var match = TomlStringPropRegex().Match(line);
+            if (!match.Success)
+                continue;
+
+            var key = match.Groups[1].Value;
+            var val = match.Groups[2].Value.Trim();
+            if (key.Equals("displayName", StringComparison.OrdinalIgnoreCase) && displayName is null)
+                displayName = val;
+            else if (key.Equals("modId", StringComparison.OrdinalIgnoreCase) && modId is null)
+                modId = val;
+            else if (key.Equals("version", StringComparison.OrdinalIgnoreCase) && version is null)
+                version = val;
+        }
+
+        return (displayName, modId, version);
+    }
+
+    private static string? ReadManifestImplementationVersion(ZipArchive archive)
+    {
+        var manifest = archive.GetEntry("META-INF/MANIFEST.MF");
+        if (manifest is null) return null;
+
+        using var reader = new StreamReader(manifest.Open(), Encoding.UTF8);
+        string? line;
+        while ((line = reader.ReadLine()) is not null)
+        {
+            if (line.StartsWith("Implementation-Version:", StringComparison.OrdinalIgnoreCase))
+            {
+                var val = line["Implementation-Version:".Length..].Trim();
+                if (!string.IsNullOrWhiteSpace(val))
+                    return val;
+            }
+        }
+        return null;
+    }
+
+    // ==================== WORLDS ====================
+
+    public WorldsListResponse ListWorlds(int maxWorldUploadMb)
+    {
+        var props = _config.ReadPropertiesDictionary();
+        var activeLevelName = props.TryGetValue("level-name", out var lvl) && !string.IsNullOrWhiteSpace(lvl)
+            ? lvl.Trim()
+            : "world";
+
+        var worlds = new List<WorldInfo>();
+        if (Directory.Exists(_paths.RootDirectory))
+        {
+            foreach (var dir in Directory.EnumerateDirectories(_paths.RootDirectory))
+            {
+                var name = Path.GetFileName(dir);
+                if (string.IsNullOrWhiteSpace(name) || name.StartsWith('.'))
+                    continue;
+
+                if (ReservedServerDirectories.Contains(name))
+                    continue;
+
+                var hasLevelDat = File.Exists(Path.Combine(dir, "level.dat"));
+                var isActive = name.Equals(activeLevelName, StringComparison.OrdinalIgnoreCase);
+
+                if (!hasLevelDat && !isActive)
+                    continue;
+
+                worlds.Add(BuildWorldInfo(dir, name, isActive));
+            }
+        }
+
+        worlds = worlds
+            .OrderByDescending(w => w.IsActive)
+            .ThenBy(w => w.Name, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        return new WorldsListResponse(activeLevelName, worlds, maxWorldUploadMb);
+    }
+
+    public WorldUploadInitResponse InitWorldUpload(int maxWorldUploadMb)
+    {
+        Directory.CreateDirectory(_worldUploadTempDir);
+        CleanupStaleWorldUploads();
+
+        var uploadId = Guid.NewGuid().ToString("N");
+        var tempPath = GetWorldUploadTempFile(uploadId);
+        using (File.Create(tempPath)) { }
+
+        return new WorldUploadInitResponse(uploadId, DefaultWorldChunkSizeBytes, maxWorldUploadMb);
+    }
+
+    public async Task<long> AppendWorldUploadChunkAsync(string uploadId, Stream chunkStream, int maxWorldUploadMb, CancellationToken ct)
+    {
+        var tempPath = GetWorldUploadTempFile(uploadId);
+        if (!File.Exists(tempPath))
+            throw new FileNotFoundException("Upload session not found or expired. Please restart the upload.", uploadId);
+
+        long maxBytes = (long)maxWorldUploadMb * 1024 * 1024;
+        await using var fs = new FileStream(tempPath, FileMode.Append, FileAccess.Write, FileShare.None, 81920, useAsync: true);
+        var buffer = new byte[81920];
+        int read;
+        while ((read = await chunkStream.ReadAsync(buffer, ct)) > 0)
+        {
+            if (fs.Length + read > maxBytes)
+            {
+                fs.Close();
+                TryDeleteFile(tempPath);
+                throw new ArgumentException($"World archive exceeds maximum allowed size of {maxWorldUploadMb} MB.");
+            }
+            await fs.WriteAsync(buffer.AsMemory(0, read), ct);
+        }
+
+        return fs.Length;
+    }
+
+    public void CancelWorldUpload(string uploadId)
+    {
+        var tempPath = GetWorldUploadTempFile(uploadId);
+        TryDeleteFile(tempPath);
+    }
+
+    public async Task<WorldUploadResponse> CompleteWorldUploadAsync(
+        string uploadId,
+        WorldUploadCompleteRequest req,
+        int maxWorldUploadMb,
+        CancellationToken ct)
+    {
+        var tempPath = GetWorldUploadTempFile(uploadId);
+        if (!File.Exists(tempPath))
+            throw new FileNotFoundException("Upload session not found or expired.", uploadId);
+
+        try
+        {
+            var info = new FileInfo(tempPath);
+            if (info.Length == 0)
+                throw new ArgumentException("Uploaded world archive is empty.");
+            if (info.Length > (long)maxWorldUploadMb * 1024 * 1024)
+                throw new ArgumentException($"World archive exceeds maximum allowed size of {maxWorldUploadMb} MB.");
+
+            return await InstallWorldFromZipAsync(
+                tempPath,
+                req.FileName,
+                req.WorldName,
+                req.Activate,
+                req.BackupExisting,
+                ct);
+        }
+        finally
+        {
+            TryDeleteFile(tempPath);
+        }
+    }
+
+    public async Task<WorldUploadResponse> UploadWorldDirectAsync(
+        IFormFile file,
+        string? worldName,
+        bool activate,
+        bool backupExisting,
+        int maxWorldUploadMb,
+        CancellationToken ct)
+    {
+        if (file is null || file.Length == 0)
+            throw new ArgumentException("Uploaded world archive is empty.");
+
+        if (file.Length > (long)maxWorldUploadMb * 1024 * 1024)
+            throw new ArgumentException($"World archive exceeds maximum allowed size of {maxWorldUploadMb} MB.");
+
+        var fileName = Path.GetFileName(file.FileName);
+        if (string.IsNullOrWhiteSpace(fileName) || !fileName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("World upload must be a .zip archive containing level.dat.");
+
+        Directory.CreateDirectory(_worldUploadTempDir);
+        var tempPath = Path.Combine(_worldUploadTempDir, $"direct-{Guid.NewGuid():N}.zip");
+        try
+        {
+            await using (var fs = File.Create(tempPath))
+            {
+                await file.CopyToAsync(fs, ct);
+            }
+
+            return await InstallWorldFromZipAsync(tempPath, fileName, worldName, activate, backupExisting, ct);
+        }
+        finally
+        {
+            TryDeleteFile(tempPath);
+        }
+    }
+
+    public WorldInfo ActivateWorld(string worldName)
+    {
+        var cleanName = ValidateWorldName(worldName);
+        var worldDir = _paths.ResolveSafePath(cleanName);
+        if (!Directory.Exists(worldDir))
+            throw new FileNotFoundException($"World folder '{cleanName}' does not exist.", cleanName);
+
+        var props = _config.ReadPropertiesDictionary();
+        props["level-name"] = cleanName;
+        _config.SaveServerProperties(new SavePropertiesRequest(props, null, UseRaw: false));
+
+        return BuildWorldInfo(worldDir, cleanName, isActive: true);
+    }
+
+    public async Task<(string TempZipPath, string DownloadFileName)> CreateWorldDownloadZipAsync(string worldName, CancellationToken ct)
+    {
+        var cleanName = ValidateWorldName(worldName);
+        var worldDir = _paths.ResolveSafePath(cleanName);
+        if (!Directory.Exists(worldDir))
+            throw new FileNotFoundException($"World folder '{cleanName}' does not exist.", cleanName);
+
+        var timestamp = DateTime.UtcNow.ToString("yyyy-MM-dd_HH-mm-ss");
+        var downloadName = $"{cleanName}_{timestamp}.zip";
+        var tempZip = Path.Combine(Path.GetTempPath(), $"mc-world-dl-{Guid.NewGuid():N}.zip");
+
+        try
+        {
+            await Task.Run(() =>
+            {
+                using var archive = ZipFile.Open(tempZip, ZipArchiveMode.Create);
+                foreach (var file in Directory.EnumerateFiles(worldDir, "*", SearchOption.AllDirectories))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (Path.GetFileName(file).Equals("session.lock", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    var rel = Path.GetRelativePath(worldDir, file).Replace('\\', '/');
+                    AddFileToZip(archive, file, $"{cleanName}/{rel}");
+                }
+            }, ct);
+
+            return (tempZip, downloadName);
+        }
+        catch
+        {
+            TryDeleteFile(tempZip);
+            throw;
+        }
+    }
+
+    public void DeleteWorld(string worldName)
+    {
+        var cleanName = ValidateWorldName(worldName);
+        var props = _config.ReadPropertiesDictionary();
+        var activeLevelName = props.TryGetValue("level-name", out var lvl) && !string.IsNullOrWhiteSpace(lvl)
+            ? lvl.Trim()
+            : "world";
+
+        if (cleanName.Equals(activeLevelName, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException($"Cannot delete the currently active world '{cleanName}'. Activate another world first.");
+
+        var worldDir = _paths.ResolveSafePath(cleanName);
+        if (!Directory.Exists(worldDir))
+            throw new FileNotFoundException($"World folder '{cleanName}' does not exist.", cleanName);
+
+        Directory.Delete(worldDir, recursive: true);
+    }
+
+    private async Task<WorldUploadResponse> InstallWorldFromZipAsync(
+        string zipPath,
+        string originalFileName,
+        string? requestedWorldName,
+        bool activate,
+        bool backupExisting,
+        CancellationToken ct)
+    {
+        if (!HasZipMagicBytes(zipPath))
+            throw new ArgumentException("Invalid .zip file (missing ZIP archive header).");
+
+        // 1. Inspect archive to find level.dat (at root or inside a single top-level directory)
+        string stripPrefix = "";
+        string? detectedFolderName = null;
+
+        using (var archive = ZipFile.OpenRead(zipPath))
+        {
+            var levelDatEntries = archive.Entries
+                .Select(e => e.FullName.Replace('\\', '/'))
+                .Where(p => !p.StartsWith("__MACOSX/", StringComparison.OrdinalIgnoreCase))
+                .Where(p => p.Equals("level.dat", StringComparison.OrdinalIgnoreCase) ||
+                            p.EndsWith("/level.dat", StringComparison.OrdinalIgnoreCase))
+                .OrderBy(p => p.Count(c => c == '/'))
+                .ToList();
+
+            if (levelDatEntries.Count == 0)
+                throw new ArgumentException("Invalid Minecraft world archive: no level.dat found inside the ZIP.");
+
+            var firstLevelDat = levelDatEntries[0];
+            var slashIdx = firstLevelDat.LastIndexOf('/');
+            if (slashIdx > 0)
+            {
+                stripPrefix = firstLevelDat[..(slashIdx + 1)];
+                var segments = stripPrefix.Split('/', StringSplitOptions.RemoveEmptyEntries);
+                detectedFolderName = segments[^1];
+            }
+        }
+
+        // 2. Determine and validate target world folder name
+        var fallbackFromZip = Path.GetFileNameWithoutExtension(originalFileName ?? "");
+        var candidateName = !string.IsNullOrWhiteSpace(requestedWorldName)
+            ? requestedWorldName.Trim()
+            : !string.IsNullOrWhiteSpace(detectedFolderName)
+                ? detectedFolderName.Trim()
+                : !string.IsNullOrWhiteSpace(fallbackFromZip)
+                    ? fallbackFromZip.Trim()
+                    : "world";
+
+        var worldName = ValidateWorldName(SanitizeWorldNameCandidate(candidateName));
+        var targetDir = _paths.ResolveSafePath(worldName);
+
+        // 3. Extract archive cleanly into a staging directory inside the server root
+        Directory.CreateDirectory(_paths.RootDirectory);
+        var stagingDir = _paths.ResolveSafePath($".world-staging-{Guid.NewGuid():N}");
+        var stagingRootWithSep = stagingDir.EndsWith(Path.DirectorySeparatorChar)
+            ? stagingDir
+            : stagingDir + Path.DirectorySeparatorChar;
+
+        try
+        {
+            await Task.Run(() =>
+            {
+                Directory.CreateDirectory(stagingDir);
+                using var archive = ZipFile.OpenRead(zipPath);
+                foreach (var entry in archive.Entries)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var fullName = entry.FullName.Replace('\\', '/');
+
+                    if (string.IsNullOrWhiteSpace(fullName) ||
+                        fullName.StartsWith("__MACOSX/", StringComparison.OrdinalIgnoreCase) ||
+                        fullName.EndsWith("/.DS_Store", StringComparison.OrdinalIgnoreCase) ||
+                        fullName.Equals(".DS_Store", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    string relPath;
+                    if (!string.IsNullOrEmpty(stripPrefix))
+                    {
+                        if (!fullName.StartsWith(stripPrefix, StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        relPath = fullName[stripPrefix.Length..];
+                    }
+                    else
+                    {
+                        relPath = fullName;
+                    }
+
+                    relPath = relPath.TrimStart('/');
+                    if (string.IsNullOrEmpty(relPath))
+                        continue;
+
+                    // Skip stale session.lock from uploaded archives
+                    if (Path.GetFileName(relPath).Equals("session.lock", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    var destPath = Path.GetFullPath(Path.Combine(stagingDir, relPath));
+                    if (!destPath.StartsWith(stagingRootWithSep, StringComparison.OrdinalIgnoreCase))
+                        throw new UnauthorizedAccessException("ZIP archive contains an unsafe path traversal entry.");
+
+                    if (fullName.EndsWith('/'))
+                    {
+                        Directory.CreateDirectory(destPath);
+                        continue;
+                    }
+
+                    Directory.CreateDirectory(Path.GetDirectoryName(destPath)!);
+                    using var src = entry.Open();
+                    using var dst = File.Create(destPath);
+                    src.CopyTo(dst);
+                }
+            }, ct);
+
+            if (!File.Exists(Path.Combine(stagingDir, "level.dat")))
+                throw new ArgumentException("Extracted world is missing level.dat.");
+
+            // 4. Back up existing world if replacing
+            string? backupFileName = null;
+            if (Directory.Exists(targetDir))
+            {
+                if (backupExisting)
+                {
+                    backupFileName = await ArchiveSingleWorldToBackupsAsync(targetDir, worldName, ct);
+                }
+
+                try
+                {
+                    Directory.Delete(targetDir, recursive: true);
+                }
+                catch (IOException ex)
+                {
+                    throw new InvalidOperationException(
+                        $"Could not replace existing world '{worldName}' because files are in use. Stop the Minecraft server first and try again. ({ex.Message})");
+                }
+            }
+
+            // 5. Move staging directory into place
+            Directory.Move(stagingDir, targetDir);
+
+            // 6. Activate in server.properties if requested
+            var props = _config.ReadPropertiesDictionary();
+            var currentActive = props.TryGetValue("level-name", out var lvl) && !string.IsNullOrWhiteSpace(lvl)
+                ? lvl.Trim()
+                : "world";
+
+            bool isActive = worldName.Equals(currentActive, StringComparison.OrdinalIgnoreCase);
+            if (activate && !isActive)
+            {
+                props["level-name"] = worldName;
+                _config.SaveServerProperties(new SavePropertiesRequest(props, null, UseRaw: false));
+                isActive = true;
+            }
+
+            var worldInfo = BuildWorldInfo(targetDir, worldName, isActive);
+            var msg = $"World '{worldName}' uploaded successfully."
+                + (backupFileName is not null ? $" Previous world backed up to backups/{backupFileName}." : "")
+                + (activate ? " Set as active level-name — restart Minecraft server to load it." : "");
+
+            return new WorldUploadResponse(worldInfo, backupFileName, isActive, msg);
+        }
+        catch
+        {
+            try { if (Directory.Exists(stagingDir)) Directory.Delete(stagingDir, recursive: true); } catch { /* ignore */ }
+            throw;
+        }
+    }
+
+    private async Task<string> ArchiveSingleWorldToBackupsAsync(string worldDir, string worldName, CancellationToken ct)
+    {
+        var backupsDir = _paths.ResolveSafePath("backups");
+        Directory.CreateDirectory(backupsDir);
+
+        var timestamp = DateTime.UtcNow.ToString("yyyy-MM-dd_HH-mm-ss");
+        var fileName = $"world-pre-upload_{worldName}_{timestamp}.zip";
+        var archivePath = _paths.ResolveSafeChild("backups", fileName);
+
+        await Task.Run(() =>
+        {
+            using var archive = ZipFile.Open(archivePath, ZipArchiveMode.Create);
+            foreach (var file in Directory.EnumerateFiles(worldDir, "*", SearchOption.AllDirectories))
+            {
+                ct.ThrowIfCancellationRequested();
+                if (Path.GetFileName(file).Equals("session.lock", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                var rel = Path.GetRelativePath(worldDir, file).Replace('\\', '/');
+                AddFileToZip(archive, file, $"{worldName}/{rel}");
+            }
+        }, ct);
+
+        return fileName;
+    }
+
+    private static WorldInfo BuildWorldInfo(string dirPath, string name, bool isActive)
+    {
+        var dirInfo = new DirectoryInfo(dirPath);
+        var hasLevelDat = File.Exists(Path.Combine(dirPath, "level.dat"));
+        var hasNether = Directory.Exists(Path.Combine(dirPath, "DIM-1"));
+        var hasEnd = Directory.Exists(Path.Combine(dirPath, "DIM1"));
+        var hasSessionLock = File.Exists(Path.Combine(dirPath, "session.lock"));
+        var size = MinecraftPathService.GetDirectorySize(dirPath);
+
+        var lastWrite = hasLevelDat
+            ? File.GetLastWriteTimeUtc(Path.Combine(dirPath, "level.dat"))
+            : dirInfo.LastWriteTimeUtc;
+
+        return new WorldInfo(
+            name,
+            isActive,
+            hasLevelDat,
+            hasNether,
+            hasEnd,
+            hasSessionLock,
+            size,
+            new DateTimeOffset(lastWrite, TimeSpan.Zero));
+    }
+
+    private string GetWorldUploadTempFile(string uploadId)
+    {
+        if (string.IsNullOrWhiteSpace(uploadId) || !UploadIdRegex().IsMatch(uploadId))
+            throw new ArgumentException("Invalid upload session ID.");
+        return Path.Combine(_worldUploadTempDir, $"{uploadId}.zip");
+    }
+
+    private void CleanupStaleWorldUploads()
+    {
+        try
+        {
+            var cutoff = DateTime.UtcNow.AddHours(-6);
+            foreach (var f in Directory.EnumerateFiles(_worldUploadTempDir, "*.zip"))
+            {
+                try
+                {
+                    if (File.GetLastWriteTimeUtc(f) < cutoff)
+                        File.Delete(f);
+                }
+                catch { /* ignore */ }
+            }
+        }
+        catch { /* ignore */ }
+    }
+
+    private static bool HasZipMagicBytes(string filePath)
+    {
+        var header = new byte[4];
+        using var fs = File.OpenRead(filePath);
+        var read = fs.Read(header, 0, header.Length);
+        return read >= 4 && header[0] == 0x50 && header[1] == 0x4B;
+    }
+
+    private static string SanitizeWorldNameCandidate(string name)
+    {
+        var cleaned = Regex.Replace(name.Trim(), @"[^a-zA-Z0-9._-]+", "_").Trim('.', '-', '_');
+        return string.IsNullOrWhiteSpace(cleaned) ? "world" : cleaned;
+    }
+
+    private static string ValidateWorldName(string name)
+    {
+        var clean = (name ?? "").Trim();
+        if (clean.Length is < 1 or > 64 || !WorldNameRegex().IsMatch(clean) || clean.Contains(".."))
+            throw new ArgumentException("World name must be 1–64 characters using only letters, numbers, dots, underscores, or hyphens.");
+
+        if (ReservedServerDirectories.Contains(clean))
+            throw new ArgumentException($"'{clean}' is a reserved Minecraft server folder name and cannot be used as a world name.");
+
+        return clean;
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try { if (File.Exists(path)) File.Delete(path); } catch { /* ignore */ }
     }
 
     // ==================== LOGS ====================
@@ -641,4 +1377,13 @@ public sealed partial class ServerManagementService
 
     [GeneratedRegex(@"^[a-zA-Z0-9_.]+$")]
     private static partial Regex PlayerNameRegex();
+
+    [GeneratedRegex(@"^([a-zA-Z0-9_]+)\s*=\s*""([^""]*)""")]
+    private static partial Regex TomlStringPropRegex();
+
+    [GeneratedRegex(@"^[a-zA-Z0-9._-]+$")]
+    private static partial Regex WorldNameRegex();
+
+    [GeneratedRegex(@"^[a-f0-9]{32}$")]
+    private static partial Regex UploadIdRegex();
 }

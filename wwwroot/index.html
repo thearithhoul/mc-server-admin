@@ -64,6 +64,9 @@
         <button class="nav-item" data-tab="players">
           <span class="nav-icon">&#9823;</span> Players
         </button>
+        <button class="nav-item" data-tab="worlds">
+          <span class="nav-icon">&#9673;</span> Worlds
+        </button>
         <button class="nav-item" data-tab="mods">
           <span class="nav-icon">&#10070;</span> Mods
         </button>
@@ -146,6 +149,7 @@
               <button class="btn btn-secondary" data-quick-cmd="save-all">Save World</button>
               <button class="btn btn-secondary" data-quick-cmd="whitelist reload">Reload Whitelist</button>
               <button class="btn btn-primary" id="dash-backup-btn">Create Backup</button>
+              <button class="btn btn-secondary" id="dash-upload-world-btn">Upload World</button>
               <button class="btn btn-secondary" id="dash-enable-rcon-btn">Auto-Enable RCON</button>
               <button class="btn btn-danger" id="dash-stop-btn">Graceful Stop</button>
             </div>
@@ -173,6 +177,16 @@
               <div class="stat-label">Online Players</div>
               <div id="dash-online-players" class="chip-list"></div>
             </div>
+          </div>
+        </div>
+
+        <div class="card mt-md">
+          <div class="card-header">
+            <h3>Currently ON Mods <span class="badge badge-success" id="dash-active-mods-count">0</span></h3>
+            <button class="btn btn-secondary btn-sm" id="dash-manage-mods-btn">Manage &amp; Upload Mods</button>
+          </div>
+          <div id="dash-active-mods-list" class="chip-list">
+            <span class="muted">Loading active mods...</span>
           </div>
         </div>
       </section>
@@ -327,23 +341,98 @@
         </div>
       </section>
 
+      <!-- TAB: WORLDS -->
+      <section id="tab-worlds" class="tab-panel">
+        <div class="card">
+          <div class="toolbar">
+            <div class="toolbar-left">
+              <h3>Upload World (.zip)</h3>
+              <span class="badge badge-info" id="worlds-active-badge">Active: --</span>
+            </div>
+            <div class="toolbar-right">
+              <label class="btn btn-primary upload-label">
+                Select World .zip
+                <input id="world-upload-input" type="file" accept=".zip" hidden />
+              </label>
+            </div>
+          </div>
+
+          <p class="muted note-bar">
+            Upload a zipped Minecraft world containing <code>level.dat</code> (either at the ZIP root or inside a folder). Large worlds are uploaded automatically in 32 MB chunks so they work through Cloudflare. Stop the Minecraft server before replacing the active world.
+          </p>
+
+          <div class="upload-options-row">
+            <input id="world-target-name" type="text" placeholder="World folder name (optional, defaults to ZIP folder name)" style="min-width: 280px; flex: 1;" />
+            <label class="inline-check">
+              <input type="checkbox" id="world-activate-check" checked />
+              Set as active world (<code>level-name</code>)
+            </label>
+            <label class="inline-check">
+              <input type="checkbox" id="world-backup-check" checked />
+              Auto-backup existing world if replacing
+            </label>
+          </div>
+
+          <div id="world-dropzone" class="dropzone">
+            Drag &amp; drop a Minecraft world <code>.zip</code> archive here to upload &amp; extract it to the server.
+          </div>
+
+          <div id="world-upload-progress" class="upload-progress hidden">
+            <div class="upload-progress-header">
+              <span id="world-upload-status">Uploading...</span>
+              <span id="world-upload-percent">0%</span>
+            </div>
+            <div class="progress-track">
+              <div id="world-upload-bar" class="progress-fill"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card mt-md">
+          <div class="card-header">
+            <h3>Installed Worlds</h3>
+            <span class="muted" id="worlds-limit-hint" style="font-size:12px"></span>
+          </div>
+          <div id="worlds-table"></div>
+        </div>
+      </section>
+
       <!-- TAB: MODS -->
       <section id="tab-mods" class="tab-panel">
         <div class="card">
           <div class="toolbar">
             <div class="toolbar-left">
-              <input id="mods-search" type="search" placeholder="Search installed mods..." />
+              <div class="segmented" id="mods-status-filter">
+                <button class="seg-btn active" data-mods-filter="enabled">Currently ON (<span id="mods-count-on">0</span>)</button>
+                <button class="seg-btn" data-mods-filter="all">All (<span id="mods-count-all">0</span>)</button>
+                <button class="seg-btn" data-mods-filter="disabled">Disabled (<span id="mods-count-off">0</span>)</button>
+              </div>
+              <input id="mods-search" type="search" placeholder="Search mods by name, ID, or file..." />
             </div>
             <div class="toolbar-right">
               <label class="btn btn-primary upload-label">
-                Upload .jar Mod
-                <input id="mod-upload-input" type="file" accept=".jar" hidden />
+                Upload .jar Mods
+                <input id="mod-upload-input" type="file" accept=".jar" multiple hidden />
+              </label>
+              <label class="btn btn-secondary upload-label">
+                Upload .zip Modpack
+                <input id="modpack-upload-input" type="file" accept=".zip" hidden />
               </label>
             </div>
           </div>
 
           <div id="mod-dropzone" class="dropzone">
-            Drag &amp; drop NeoForge <code>.jar</code> mod files here to install into <code>mods/</code> (restart server to load changes).
+            Drag &amp; drop one or more <code>.jar</code> mod files — or a <code>.zip</code> modpack — here to install into <code>mods/</code> (restart server to load changes).
+          </div>
+
+          <div id="mod-upload-progress" class="upload-progress hidden">
+            <div class="upload-progress-header">
+              <span id="mod-upload-status">Uploading...</span>
+              <span id="mod-upload-percent">0%</span>
+            </div>
+            <div class="progress-track">
+              <div id="mod-upload-bar" class="progress-fill"></div>
+            </div>
           </div>
 
           <div id="mods-table" class="mt-md"></div>

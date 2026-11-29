@@ -7,6 +7,9 @@
     propsRaw: "",
     propsMode: "visual",
     mods: [],
+    modsFilter: "enabled",
+    worldsData: null,
+    worldUploading: false,
     configs: [],
     activeConfigPath: null,
     rconHistory: [],
@@ -221,6 +224,7 @@
     properties: "Server Properties",
     jvm: "JVM & EULA",
     players: "Players Management",
+    worlds: "Worlds Manager",
     mods: "Mods Manager",
     configs: "Mod Config Files",
     console: "RCON Console & Logs",
@@ -253,6 +257,7 @@
         case "properties": await loadProperties(); break;
         case "jvm": await loadJvm(); break;
         case "players": await loadPlayers(); break;
+        case "worlds": await loadWorlds(); break;
         case "mods": await loadMods(); break;
         case "configs": await loadConfigsList(); break;
         case "console": await loadConsoleAndLogs(); break;
@@ -345,6 +350,20 @@
     warnContainer.innerHTML = (data.warnings || [])
       .map((w) => `<div class="alert alert-warning">${escapeHtml(w)}</div>`)
       .join("");
+
+    const activeMods = data.activeMods || [];
+    $("#dash-active-mods-count").textContent = activeMods.length;
+    const activeModsBox = $("#dash-active-mods-list");
+    if (activeMods.length === 0) {
+      activeModsBox.innerHTML = `<span class="muted">No active mods currently enabled in <code>mods/</code>.</span>`;
+    } else {
+      activeModsBox.innerHTML = activeMods
+        .map((m) => {
+          const ver = m.version ? ` <span style="opacity:0.75;font-weight:500">v${escapeHtml(m.version)}</span>` : "";
+          return `<span class="chip" title="${escapeHtml(m.fileName)}">${escapeHtml(m.displayName)}${ver}</span>`;
+        })
+        .join("");
+    }
   }
 
   $$("[data-quick-cmd]").forEach((btn) => {
@@ -414,6 +433,8 @@
   });
 
   $("#dash-backup-btn").addEventListener("click", () => triggerBackup());
+  $("#dash-upload-world-btn").addEventListener("click", () => switchTab("worlds"));
+  $("#dash-manage-mods-btn").addEventListener("click", () => switchTab("mods"));
   $("#dash-enable-rcon-btn").addEventListener("click", () => enableRconQuick());
   $("#props-enable-rcon-btn").addEventListener("click", () => enableRconQuick());
 
@@ -816,6 +837,183 @@
     } catch (err) { toast(err.message, true); }
   });
 
+  // ==================== WORLDS ====================
+
+  async function loadWorlds() {
+    state.worldsData = await api("/api/worlds");
+    renderWorlds();
+  }
+
+  function renderWorlds() {
+    const data = state.worldsData;
+    if (!data) return;
+
+    $("#worlds-active-badge").textContent = `Active: ${data.activeLevelName || "world"}`;
+    $("#worlds-limit-hint").textContent = `Max upload size: ${data.maxWorldUploadMb || 1024} MB`;
+
+    const worlds = data.worlds || [];
+    $("#worlds-table").innerHTML = worlds.length === 0
+      ? `<div class="empty-state">No world folders found yet. Upload a world <code>.zip</code> above or start the Minecraft server once to generate one.</div>`
+      : `<table class="data-table">
+          <thead><tr><th>World</th><th>Dimensions</th><th>Size</th><th>Modified</th><th></th></tr></thead>
+          <tbody>
+            ${worlds.map((w) => {
+              const dims = [
+                w.hasLevelDat ? `<span class="badge badge-success">Overworld</span>` : `<span class="badge badge-warning">No level.dat</span>`,
+                w.hasNether ? `<span class="badge badge-muted">Nether</span>` : "",
+                w.hasEnd ? `<span class="badge badge-muted">The End</span>` : ""
+              ].filter(Boolean).join("");
+              return `
+                <tr>
+                  <td>
+                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                      <strong>${escapeHtml(w.name)}</strong>
+                      ${w.isActive ? `<span class="badge badge-success">Active (level-name)</span>` : `<span class="badge badge-muted">Inactive</span>`}
+                    </div>
+                  </td>
+                  <td><div class="dim-badges">${dims}</div></td>
+                  <td>${formatBytes(w.sizeBytes)}</td>
+                  <td class="muted">${formatDate(w.lastModified)}</td>
+                  <td class="table-actions">
+                    ${w.isActive ? "" : `<button class="btn btn-primary btn-sm" data-activate-world="${escapeHtml(w.name)}">Set Active</button>`}
+                    <a class="btn btn-secondary btn-sm" href="/api/worlds/${encodeURIComponent(w.name)}/download">Download .zip</a>
+                    ${w.isActive ? "" : `<button class="btn btn-danger btn-sm" data-del-world="${escapeHtml(w.name)}">Delete</button>`}
+                  </td>
+                </tr>`;
+            }).join("")}
+          </tbody>
+        </table>`;
+
+    $$("[data-activate-world]").forEach((btn) => btn.addEventListener("click", async () => {
+      const name = btn.dataset.activateWorld;
+      if (!confirm(`Set "${name}" as the active world (level-name) in server.properties?`)) return;
+      try {
+        await api(`/api/worlds/${encodeURIComponent(name)}/activate`, { method: "POST" });
+        await loadWorlds();
+        toast(`Active world set to "${name}". Restart the Minecraft server to load it.`);
+      } catch (err) { toast(err.message, true); }
+    }));
+
+    $$("[data-del-world]").forEach((btn) => btn.addEventListener("click", async () => {
+      const name = btn.dataset.delWorld;
+      if (!confirm(`Permanently delete world folder "${name}"? This cannot be undone!`)) return;
+      try {
+        await api(`/api/worlds/${encodeURIComponent(name)}`, { method: "DELETE" });
+        await loadWorlds();
+        toast(`Deleted world "${name}".`);
+      } catch (err) { toast(err.message, true); }
+    }));
+  }
+
+  function setWorldProgress(visible, statusText = "", pct = 0) {
+    const box = $("#world-upload-progress");
+    box.classList.toggle("hidden", !visible);
+    if (visible) {
+      $("#world-upload-status").textContent = statusText;
+      $("#world-upload-percent").textContent = `${Math.round(pct)}%`;
+      $("#world-upload-bar").style.width = `${Math.min(100, Math.max(0, pct))}%`;
+    }
+  }
+
+  async function uploadWorldZip(file) {
+    if (state.worldUploading) {
+      toast("A world upload is already in progress.", true);
+      return;
+    }
+
+    if (!file || !file.name.toLowerCase().endsWith(".zip")) {
+      toast("Please select a .zip archive containing your Minecraft world (with level.dat).", true);
+      return;
+    }
+
+    const targetWorldName = ($("#world-target-name").value || "").trim();
+    const activate = $("#world-activate-check").checked;
+    const backupExisting = $("#world-backup-check").checked;
+
+    state.worldUploading = true;
+    let uploadId = null;
+
+    try {
+      setWorldProgress(true, `Initializing upload for ${file.name}...`, 2);
+      const init = await api("/api/worlds/upload/init", { method: "POST" });
+      uploadId = init.uploadId;
+      const chunkSize = init.chunkSizeBytes || (32 * 1024 * 1024);
+      const maxBytes = (init.maxWorldUploadMb || 1024) * 1024 * 1024;
+
+      if (file.size > maxBytes) {
+        throw new Error(`World archive (${formatBytes(file.size)}) exceeds the ${init.maxWorldUploadMb} MB limit.`);
+      }
+
+      let offset = 0;
+      while (offset < file.size) {
+        const end = Math.min(offset + chunkSize, file.size);
+        const chunk = file.slice(offset, end);
+        const pct = Math.round((offset / file.size) * 85);
+        setWorldProgress(
+          true,
+          `Uploading ${file.name} (${formatBytes(offset)} / ${formatBytes(file.size)})...`,
+          pct
+        );
+
+        await api(`/api/worlds/upload/${encodeURIComponent(uploadId)}/chunk`, {
+          method: "POST",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: chunk
+        });
+
+        offset = end;
+      }
+
+      setWorldProgress(true, "Extracting and verifying world archive (level.dat)...", 92);
+      const result = await api(`/api/worlds/upload/${encodeURIComponent(uploadId)}/complete`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          fileName: file.name,
+          worldName: targetWorldName || null,
+          activate,
+          backupExisting
+        })
+      });
+
+      uploadId = null; // completed & cleaned up server-side
+      setWorldProgress(true, "Upload complete!", 100);
+      $("#world-target-name").value = "";
+      toast(result.message);
+      await loadWorlds();
+      setTimeout(() => setWorldProgress(false), 1800);
+    } catch (err) {
+      if (uploadId) {
+        api(`/api/worlds/upload/${encodeURIComponent(uploadId)}`, { method: "DELETE" }).catch(() => {});
+      }
+      setWorldProgress(false);
+      toast(`World upload failed: ${err.message}`, true);
+    } finally {
+      state.worldUploading = false;
+    }
+  }
+
+  $("#world-upload-input").addEventListener("change", (e) => {
+    if (e.target.files && e.target.files.length > 0) {
+      uploadWorldZip(e.target.files[0]);
+      e.target.value = "";
+    }
+  });
+
+  const worldDropzone = $("#world-dropzone");
+  worldDropzone.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    worldDropzone.classList.add("dragover");
+  });
+  worldDropzone.addEventListener("dragleave", () => worldDropzone.classList.remove("dragover"));
+  worldDropzone.addEventListener("drop", (e) => {
+    e.preventDefault();
+    worldDropzone.classList.remove("dragover");
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      uploadWorldZip(e.dataTransfer.files[0]);
+    }
+  });
+
   // ==================== MODS ====================
 
   async function loadMods() {
@@ -824,25 +1022,58 @@
   }
 
   function renderMods() {
+    const enabledCount = state.mods.filter((m) => m.enabled).length;
+    const disabledCount = state.mods.length - enabledCount;
+    $("#mods-count-on").textContent = enabledCount;
+    $("#mods-count-all").textContent = state.mods.length;
+    $("#mods-count-off").textContent = disabledCount;
+
     const filter = ($("#mods-search").value || "").trim().toLowerCase();
-    const filtered = state.mods.filter((m) => !filter || m.fileName.toLowerCase().includes(filter));
+    const filtered = state.mods.filter((m) => {
+      if (state.modsFilter === "enabled" && !m.enabled) return false;
+      if (state.modsFilter === "disabled" && m.enabled) return false;
+      if (!filter) return true;
+      return (
+        (m.fileName || "").toLowerCase().includes(filter) ||
+        (m.displayName || "").toLowerCase().includes(filter) ||
+        (m.modId || "").toLowerCase().includes(filter) ||
+        (m.version || "").toLowerCase().includes(filter)
+      );
+    });
+
+    const emptyMsg = state.modsFilter === "enabled"
+      ? `No mods are currently ON in <code>mods/</code>.`
+      : state.modsFilter === "disabled"
+        ? `No disabled mods in <code>mods/</code>.`
+        : `No mods found in <code>mods/</code>.`;
 
     $("#mods-table").innerHTML = filtered.length === 0
-      ? `<div class="empty-state">No mods found in <code>mods/</code>.</div>`
+      ? `<div class="empty-state">${emptyMsg}</div>`
       : `<table class="data-table">
-          <thead><tr><th>Mod File</th><th>Status</th><th>Size</th><th>Modified</th><th></th></tr></thead>
+          <thead><tr><th>Mod</th><th>Status</th><th>Size</th><th>Modified</th><th></th></tr></thead>
           <tbody>
-            ${filtered.map((m) => `
-              <tr>
-                <td><strong>${escapeHtml(m.displayName)}</strong><div class="muted" style="font-size:11px">${escapeHtml(m.fileName)}</div></td>
-                <td><span class="badge ${m.enabled ? "badge-success" : "badge-muted"}">${m.enabled ? "Enabled" : "Disabled"}</span></td>
-                <td>${formatBytes(m.sizeBytes)}</td>
-                <td class="muted">${formatDate(m.lastModified)}</td>
-                <td class="table-actions">
-                  <button class="btn btn-secondary btn-sm" data-toggle-mod="${escapeHtml(m.fileName)}">${m.enabled ? "Disable" : "Enable"}</button>
-                  <button class="btn btn-danger btn-sm" data-del-mod="${escapeHtml(m.fileName)}">Delete</button>
-                </td>
-              </tr>`).join("")}
+            ${filtered.map((m) => {
+              const metaBadges = [
+                m.version ? `<span class="badge badge-info">v${escapeHtml(m.version)}</span>` : "",
+                m.loader ? `<span class="badge badge-muted">${escapeHtml(m.loader)}</span>` : "",
+                m.modId ? `<code>${escapeHtml(m.modId)}</code>` : ""
+              ].filter(Boolean).join("");
+              return `
+                <tr>
+                  <td>
+                    <strong>${escapeHtml(m.displayName)}</strong>
+                    ${metaBadges ? `<div class="mod-meta-row">${metaBadges}</div>` : ""}
+                    <div class="muted" style="font-size:11px;margin-top:2px">${escapeHtml(m.fileName)}</div>
+                  </td>
+                  <td><span class="badge ${m.enabled ? "badge-success" : "badge-muted"}">${m.enabled ? "ON" : "OFF"}</span></td>
+                  <td>${formatBytes(m.sizeBytes)}</td>
+                  <td class="muted">${formatDate(m.lastModified)}</td>
+                  <td class="table-actions">
+                    <button class="btn btn-secondary btn-sm" data-toggle-mod="${escapeHtml(m.fileName)}">${m.enabled ? "Turn OFF" : "Turn ON"}</button>
+                    <button class="btn btn-danger btn-sm" data-del-mod="${escapeHtml(m.fileName)}">Delete</button>
+                  </td>
+                </tr>`;
+            }).join("")}
           </tbody>
         </table>`;
 
@@ -865,23 +1096,66 @@
     }));
   }
 
+  $$("[data-mods-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.modsFilter = btn.dataset.modsFilter;
+      $$("[data-mods-filter]").forEach((b) => b.classList.toggle("active", b === btn));
+      renderMods();
+    });
+  });
+
   $("#mods-search").addEventListener("input", renderMods);
 
-  async function uploadModFiles(files) {
+  function setModProgress(visible, statusText = "", pct = 0) {
+    const box = $("#mod-upload-progress");
+    box.classList.toggle("hidden", !visible);
+    if (visible) {
+      $("#mod-upload-status").textContent = statusText;
+      $("#mod-upload-percent").textContent = `${Math.round(pct)}%`;
+      $("#mod-upload-bar").style.width = `${Math.min(100, Math.max(0, pct))}%`;
+    }
+  }
+
+  async function uploadModFiles(fileList) {
+    const files = Array.from(fileList || []);
+    if (files.length === 0) return;
+
+    let completed = 0;
     for (const file of files) {
+      const pct = Math.round((completed / files.length) * 100);
+      setModProgress(true, `Uploading ${file.name} (${completed + 1}/${files.length})...`, pct);
+
       const fd = new FormData();
       fd.append("file", file);
+
       try {
-        await api("/api/mods/upload", { method: "POST", body: fd });
-        toast(`Uploaded ${file.name}.`);
+        if (file.name.toLowerCase().endsWith(".zip")) {
+          const res = await api("/api/mods/upload-pack", { method: "POST", body: fd });
+          toast(`Extracted ${res.count} mod(s) from ${file.name}.`);
+        } else {
+          await api("/api/mods/upload", { method: "POST", body: fd });
+          toast(`Uploaded ${file.name}.`);
+        }
       } catch (err) {
         toast(`Upload failed (${file.name}): ${err.message}`, true);
       }
+
+      completed++;
     }
+
+    setModProgress(true, "Finished uploading mods.", 100);
     await loadMods();
+    setTimeout(() => setModProgress(false), 1200);
   }
 
   $("#mod-upload-input").addEventListener("change", (e) => {
+    if (e.target.files && e.target.files.length > 0) {
+      uploadModFiles(e.target.files);
+      e.target.value = "";
+    }
+  });
+
+  $("#modpack-upload-input").addEventListener("change", (e) => {
     if (e.target.files && e.target.files.length > 0) {
       uploadModFiles(e.target.files);
       e.target.value = "";

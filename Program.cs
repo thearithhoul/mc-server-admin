@@ -20,16 +20,17 @@ builder.Services.Configure<AdminOptions>(opts =>
     ApplyEnv("ADMIN_PASSWORD", v => opts.AdminPassword = v);
     ApplyEnvInt("SESSION_TIMEOUT_HOURS", v => opts.SessionTimeoutHours = v);
     ApplyEnvInt("MAX_MOD_UPLOAD_MB", v => opts.MaxModUploadMb = v);
+    ApplyEnvInt("MAX_WORLD_UPLOAD_MB", v => opts.MaxWorldUploadMb = v);
 });
 
 builder.Services.Configure<FormOptions>(options =>
 {
-    options.MultipartBodyLengthLimit = 250 * 1024 * 1024; // 250 MB ceiling
+    options.MultipartBodyLengthLimit = 1024L * 1024 * 1024; // 1 GB ceiling
 });
 
 builder.WebHost.ConfigureKestrel(options =>
 {
-    options.Limits.MaxRequestBodySize = 250 * 1024 * 1024;
+    options.Limits.MaxRequestBodySize = 1024L * 1024 * 1024;
 });
 
 builder.Services.AddSingleton<MinecraftPathService>();
@@ -228,7 +229,8 @@ app.MapGet("/api/dashboard", async (
         backupsSize,
         freeBytes,
         totalBytes,
-        warnings);
+        warnings,
+        mods.Where(m => m.Enabled).ToList());
 
     return Results.Ok(summary);
 });
@@ -308,8 +310,11 @@ app.MapDelete("/api/players/ban-ips/{ip}", async (string ip, bool? syncRcon, Ser
 
 // ==================== MODS ====================
 
-app.MapGet("/api/mods", (ServerManagementService mgmt) =>
-    Results.Ok(mgmt.ListMods()));
+app.MapGet("/api/mods", (string? status, ServerManagementService mgmt) =>
+    Results.Ok(mgmt.ListMods(status)));
+
+app.MapGet("/api/mods/active", (ServerManagementService mgmt) =>
+    Results.Ok(mgmt.ListMods("enabled")));
 
 app.MapPost("/api/mods/upload", async (HttpRequest request, ServerManagementService mgmt, IOptions<AdminOptions> opts, CancellationToken ct) =>
 {
@@ -325,6 +330,21 @@ app.MapPost("/api/mods/upload", async (HttpRequest request, ServerManagementServ
     return Results.Ok(uploaded);
 });
 
+app.MapPost("/api/mods/upload-pack", async (HttpRequest request, ServerManagementService mgmt, IOptions<AdminOptions> opts, CancellationToken ct) =>
+{
+    if (!request.HasFormContentType)
+        throw new ArgumentException("Expected multipart/form-data upload.");
+
+    var form = await request.ReadFormAsync(ct);
+    var file = form.Files.FirstOrDefault();
+    if (file is null)
+        throw new ArgumentException("No .zip archive uploaded.");
+
+    var maxMb = Math.Max(opts.Value.MaxModUploadMb, 250);
+    var installed = await mgmt.UploadModPackZipAsync(file, maxMb, ct);
+    return Results.Ok(new { count = installed.Count, mods = installed });
+});
+
 app.MapPost("/api/mods/{fileName}/toggle", (string fileName, ServerManagementService mgmt) =>
     Results.Ok(mgmt.ToggleMod(Uri.UnescapeDataString(fileName))));
 
@@ -332,6 +352,72 @@ app.MapDelete("/api/mods/{fileName}", (string fileName, ServerManagementService 
 {
     mgmt.DeleteMod(Uri.UnescapeDataString(fileName));
     return Results.Ok(new { deleted = fileName });
+});
+
+// ==================== WORLDS ====================
+
+app.MapGet("/api/worlds", (ServerManagementService mgmt, IOptions<AdminOptions> opts) =>
+    Results.Ok(mgmt.ListWorlds(opts.Value.MaxWorldUploadMb)));
+
+app.MapPost("/api/worlds/upload/init", (ServerManagementService mgmt, IOptions<AdminOptions> opts) =>
+    Results.Ok(mgmt.InitWorldUpload(opts.Value.MaxWorldUploadMb)));
+
+app.MapPost("/api/worlds/upload/{uploadId}/chunk", async (string uploadId, HttpRequest request, ServerManagementService mgmt, IOptions<AdminOptions> opts, CancellationToken ct) =>
+{
+    var bytesReceived = await mgmt.AppendWorldUploadChunkAsync(uploadId, request.Body, opts.Value.MaxWorldUploadMb, ct);
+    return Results.Ok(new { uploadId, bytesReceived });
+});
+
+app.MapPost("/api/worlds/upload/{uploadId}/complete", async (string uploadId, WorldUploadCompleteRequest req, ServerManagementService mgmt, IOptions<AdminOptions> opts, CancellationToken ct) =>
+{
+    var result = await mgmt.CompleteWorldUploadAsync(uploadId, req, opts.Value.MaxWorldUploadMb, ct);
+    return Results.Ok(result);
+});
+
+app.MapDelete("/api/worlds/upload/{uploadId}", (string uploadId, ServerManagementService mgmt) =>
+{
+    mgmt.CancelWorldUpload(uploadId);
+    return Results.Ok(new { cancelled = true });
+});
+
+app.MapPost("/api/worlds/upload", async (HttpRequest request, ServerManagementService mgmt, IOptions<AdminOptions> opts, CancellationToken ct) =>
+{
+    if (!request.HasFormContentType)
+        throw new ArgumentException("Expected multipart/form-data upload.");
+
+    var form = await request.ReadFormAsync(ct);
+    var file = form.Files.FirstOrDefault();
+    if (file is null)
+        throw new ArgumentException("No world .zip file uploaded.");
+
+    var worldName = form["worldName"].FirstOrDefault();
+    var activate = !string.Equals(form["activate"].FirstOrDefault(), "false", StringComparison.OrdinalIgnoreCase);
+    var backupExisting = !string.Equals(form["backupExisting"].FirstOrDefault(), "false", StringComparison.OrdinalIgnoreCase);
+
+    var result = await mgmt.UploadWorldDirectAsync(file, worldName, activate, backupExisting, opts.Value.MaxWorldUploadMb, ct);
+    return Results.Ok(result);
+});
+
+app.MapPost("/api/worlds/{name}/activate", (string name, ServerManagementService mgmt) =>
+    Results.Ok(mgmt.ActivateWorld(Uri.UnescapeDataString(name))));
+
+app.MapGet("/api/worlds/{name}/download", async (string name, HttpContext ctx, ServerManagementService mgmt, CancellationToken ct) =>
+{
+    var cleanName = Uri.UnescapeDataString(name);
+    var (tempZip, downloadName) = await mgmt.CreateWorldDownloadZipAsync(cleanName, ct);
+    ctx.Response.OnCompleted(() =>
+    {
+        try { if (File.Exists(tempZip)) File.Delete(tempZip); } catch { /* ignore */ }
+        return Task.CompletedTask;
+    });
+    return Results.File(tempZip, "application/zip", downloadName);
+});
+
+app.MapDelete("/api/worlds/{name}", (string name, ServerManagementService mgmt) =>
+{
+    var cleanName = Uri.UnescapeDataString(name);
+    mgmt.DeleteWorld(cleanName);
+    return Results.Ok(new { deleted = cleanName });
 });
 
 // ==================== MOD CONFIG FILES ====================

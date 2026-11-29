@@ -381,6 +381,12 @@ code {
   color: #fecaca;
 }
 
+.alert-success {
+  background: var(--accent-soft);
+  border-color: rgba(34, 197, 94, 0.45);
+  color: #bbf7d0;
+}
+
 .banner-inline {
   margin-bottom: 16px;
 }
@@ -976,6 +982,64 @@ textarea:focus {
 
 .toast.error {
   border-left-color: var(--danger);
+}
+
+/* Modal & Setup Command Blocks */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 9000;
+  background: rgba(5, 8, 13, 0.72);
+  backdrop-filter: blur(3px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+}
+
+.modal-card {
+  width: 100%;
+  max-width: 640px;
+  max-height: 90vh;
+  overflow-y: auto;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 20px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+}
+
+.setup-cmd-block {
+  margin-bottom: 12px;
+}
+
+.setup-cmd-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.setup-cmd-code {
+  margin: 0;
+  padding: 10px 12px;
+  background: #090c10;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: #86efac;
+  white-space: pre-wrap;
+  word-break: break-all;
+  user-select: all;
+}
+
+#dash-power-badge.clickable {
+  cursor: pointer;
 }
 
 /* Responsive */

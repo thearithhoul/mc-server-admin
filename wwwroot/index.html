@@ -159,8 +159,13 @@
               <button class="btn btn-danger" data-power-action="stop">&#9632; Stop Server</button>
             </div>
             <div id="power-setup-notice" class="alert alert-warning hidden" style="margin-bottom:12px;font-size:12px">
-              <strong>One-time Ubuntu setup for Start/Restart from Docker:</strong>
-              Run <code>sudo bash scripts/install-ubuntu-control.sh --dir /opt/minecraft --service minecraft</code> on your Ubuntu host. (Stop works via RCON even without it.)
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+                <div>
+                  <strong>One-time Ubuntu setup required for Start / Restart from Docker.</strong>
+                  Install the host systemd control bridge once on Ubuntu.
+                </div>
+                <button class="btn btn-warning btn-sm" id="open-power-setup-btn" type="button">Power Control Setup</button>
+              </div>
             </div>
             <div class="quick-actions-grid">
               <button class="btn btn-secondary" data-quick-cmd="save-all">Save World</button>
@@ -560,6 +565,51 @@
         </div>
       </section>
     </main>
+  </div>
+
+  <!-- Power Control Setup Modal -->
+  <div id="power-setup-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="power-setup-title">
+    <div class="modal-card">
+      <div class="card-header" style="margin-bottom:10px">
+        <h3 id="power-setup-title">Power Control Setup (Ubuntu Host)</h3>
+        <button class="btn btn-ghost btn-sm" id="power-setup-close-btn" type="button" aria-label="Close">&times;</button>
+      </div>
+      <p class="muted" style="margin-top:0;font-size:13px">
+        Because this admin panel runs inside Docker, Ubuntu needs a lightweight one-time <code>systemd</code> control bridge so Docker can Start, Stop, and Restart <code id="power-setup-service">minecraft.service</code> safely without SSH or Docker socket access.
+      </p>
+
+      <div class="setup-cmd-block">
+        <div class="setup-cmd-label">
+          <span>Option 1 (Recommended) — Run directly from the running Docker container</span>
+          <button class="btn btn-secondary btn-sm" type="button" data-copy-target="power-cmd-docker">Copy</button>
+        </div>
+        <pre class="setup-cmd-code" id="power-cmd-docker">docker exec minecraft-admin cat /app/scripts/install-ubuntu-control.sh | sudo bash</pre>
+      </div>
+
+      <div class="setup-cmd-block">
+        <div class="setup-cmd-label">
+          <span>Option 2 — Run via curl on the Ubuntu host</span>
+          <button class="btn btn-secondary btn-sm" type="button" data-copy-target="power-cmd-curl">Copy</button>
+        </div>
+        <pre class="setup-cmd-code" id="power-cmd-curl">curl -fsSL http://127.0.0.1:8080/setup/install-ubuntu-control.sh | sudo bash</pre>
+      </div>
+
+      <p class="muted" style="font-size:12px;margin:8px 0 14px">
+        The script auto-detects your mounted Minecraft folder from Docker (fallback: <code>/opt/minecraft</code>). To override manually, append <code>-s -- --dir /opt/minecraft --service minecraft</code>.
+      </p>
+
+      <div id="power-setup-modal-status" class="alert alert-warning" style="font-size:12px;margin-bottom:14px">
+        Waiting for Ubuntu systemd control bridge (<code>.admin-control/bridge.json</code>)...
+      </div>
+
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+        <a class="btn btn-ghost btn-sm" href="/api/server/control/install-script" download="install-ubuntu-control.sh">Download Script</a>
+        <div style="display:flex;gap:8px">
+          <button class="btn btn-primary btn-sm" id="power-setup-recheck-btn" type="button">Re-check Status</button>
+          <button class="btn btn-secondary btn-sm" id="power-setup-done-btn" type="button">Close</button>
+        </div>
+      </div>
+    </div>
   </div>
 
   <script src="/js/app.js"></script>

@@ -8,4 +8,11 @@
     <AssemblyName>MinecraftAdmin</AssemblyName>
   </PropertyGroup>
 
+  <ItemGroup>
+    <Content Include="scripts\install-ubuntu-control.sh">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
+  </ItemGroup>
+
 </Project>

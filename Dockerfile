@@ -17,6 +17,7 @@ ENV ASPNETCORE_ENVIRONMENT=Production
 ENV MC_SERVER_DIR=/mc-server
 
 COPY --from=build /app/publish ./
+RUN sed -i 's/\r$//' /app/scripts/install-ubuntu-control.sh && chmod +x /app/scripts/install-ubuntu-control.sh
 
 EXPOSE 8080
 

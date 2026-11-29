@@ -240,8 +240,21 @@ app.MapGet("/api/dashboard", async (
 
 // ==================== SERVER POWER CONTROL ====================
 
+app.MapGet("/setup/install-ubuntu-control.sh", (ServerControlService control) =>
+{
+    var script = control.GetInstallScriptContent();
+    return Results.Text(script, "text/plain; charset=utf-8", new System.Text.UTF8Encoding(false));
+});
+
 app.MapGet("/api/server/control", async (ServerControlService control, CancellationToken ct) =>
     Results.Ok(await control.GetStatusAsync(ct)));
+
+app.MapGet("/api/server/control/install-script", (ServerControlService control) =>
+{
+    var script = control.GetInstallScriptContent();
+    var bytes = new System.Text.UTF8Encoding(false).GetBytes(script);
+    return Results.File(bytes, "application/x-sh", "install-ubuntu-control.sh");
+});
 
 app.MapPost("/api/server/start", async (ServerControlService control, CancellationToken ct) =>
     Results.Ok(await control.ExecutePowerActionAsync("start", ct)));

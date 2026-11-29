@@ -336,7 +336,7 @@
       api("/api/server/control").catch(() => null)
     ]);
     updateStatusWidgets(data.status);
-    updatePowerControlWidgets(control);
+    updatePowerControlWidgets(control, !!data.status.online);
 
     $("#dash-ram").textContent = `${data.minRam || "?"} – ${data.maxRam || "?"}`;
     $("#dash-gameplay").textContent = `${data.gamemode} • ${data.difficulty}`;
@@ -403,29 +403,137 @@
     });
   });
 
-  function updatePowerControlWidgets(control) {
+  let lastControlStatus = null;
+  let lastServerOnline = false;
+
+  function updatePowerControlWidgets(control, serverOnline) {
+    if (control !== undefined) lastControlStatus = control;
+    if (typeof serverOnline === "boolean") lastServerOnline = serverOnline;
+
     const badge = $("#dash-power-badge");
     const notice = $("#power-setup-notice");
     if (!badge) return;
 
-    if (!control) {
+    const current = lastControlStatus;
+    if (!current) {
       badge.textContent = "Control: --";
       badge.className = "badge badge-muted";
+      badge.title = "";
       return;
     }
 
-    if (control.ready) {
-      badge.textContent = control.serviceState
-        ? `Service: ${control.serviceState}`
-        : `Control: Ready`;
+    if (current.ready) {
+      const stateText = current.serviceState;
+      const isStaleTransitional = lastServerOnline && (stateText === "activating" || stateText === "inactive" || stateText === "deactivating");
+      badge.textContent = (!stateText || isStaleTransitional)
+        ? "Control: Ready"
+        : `Service: ${stateText}`;
       badge.className = "badge badge-success";
+      badge.title = current.message || "Ubuntu systemd control bridge is active.";
       if (notice) notice.classList.add("hidden");
     } else {
       badge.textContent = "Control: Setup Needed";
-      badge.className = "badge badge-warning";
+      badge.className = "badge badge-warning clickable";
+      badge.title = "Click to open Ubuntu Power Control Setup";
       if (notice) notice.classList.remove("hidden");
     }
   }
+
+  function openPowerSetupModal(control) {
+    const modal = $("#power-setup-modal");
+    if (!modal) return;
+    const info = control || lastControlStatus;
+    const svc = (info && info.serviceName) ? info.serviceName : "minecraft";
+    const svcEl = $("#power-setup-service");
+    if (svcEl) svcEl.textContent = `${svc}.service`;
+
+    const suffix = svc !== "minecraft" ? ` -s -- --service ${svc}` : "";
+    const dockerCmdEl = $("#power-cmd-docker");
+    const curlCmdEl = $("#power-cmd-curl");
+    if (dockerCmdEl) {
+      dockerCmdEl.textContent = `docker exec minecraft-admin cat /app/scripts/install-ubuntu-control.sh | sudo bash${suffix}`;
+    }
+    if (curlCmdEl) {
+      curlCmdEl.textContent = `curl -fsSL http://127.0.0.1:8080/setup/install-ubuntu-control.sh | sudo bash${suffix}`;
+    }
+
+    const statusEl = $("#power-setup-modal-status");
+    if (statusEl) {
+      if (info && info.ready) {
+        statusEl.className = "alert alert-success";
+        statusEl.textContent = info.message || `Ubuntu systemd control bridge is active for '${svc}.service'.`;
+      } else {
+        statusEl.className = "alert alert-warning";
+        statusEl.textContent = (info && info.message)
+          || `Run one of the commands above on your Ubuntu host, then click "Re-check Status".`;
+      }
+    }
+
+    modal.classList.remove("hidden");
+  }
+
+  function closePowerSetupModal() {
+    const modal = $("#power-setup-modal");
+    if (modal) modal.classList.add("hidden");
+  }
+
+  async function recheckPowerControl() {
+    const btn = $("#power-setup-recheck-btn");
+    if (btn) btn.disabled = true;
+    try {
+      const control = await api("/api/server/control");
+      updatePowerControlWidgets(control);
+      openPowerSetupModal(control);
+      if (control.ready) {
+        toast("Ubuntu systemd control bridge detected! Start / Stop / Restart is now ready.");
+      } else {
+        toast("Control bridge not detected yet. Make sure you ran the installer on Ubuntu.", true);
+      }
+    } catch (err) {
+      toast(err.message, true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  $("#open-power-setup-btn")?.addEventListener("click", () => openPowerSetupModal());
+  $("#dash-power-badge")?.addEventListener("click", () => {
+    if (!lastControlStatus || !lastControlStatus.ready) {
+      openPowerSetupModal();
+    }
+  });
+  $("#power-setup-close-btn")?.addEventListener("click", closePowerSetupModal);
+  $("#power-setup-done-btn")?.addEventListener("click", closePowerSetupModal);
+  $("#power-setup-recheck-btn")?.addEventListener("click", recheckPowerControl);
+  $("#power-setup-modal")?.addEventListener("click", (e) => {
+    if (e.target === $("#power-setup-modal")) closePowerSetupModal();
+  });
+
+  $$("[data-copy-target]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const el = document.getElementById(btn.dataset.copyTarget);
+      if (!el) return;
+      const text = el.textContent.trim();
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(text);
+        } else {
+          const ta = document.createElement("textarea");
+          ta.value = text;
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          ta.remove();
+        }
+        const prev = btn.textContent;
+        btn.textContent = "Copied!";
+        setTimeout(() => { btn.textContent = prev; }, 1600);
+        toast("Install command copied to clipboard.");
+      } catch {
+        toast("Could not copy automatically — please select and copy the command manually.", true);
+      }
+    });
+  });
 
   let fastPollTimer = null;
   function startFastStatusPolling() {
@@ -462,6 +570,10 @@
         setTimeout(() => {
           if (state.activeTab === "dashboard") loadDashboard().catch(() => {});
         }, 2000);
+      } else if (res.method === "unconfigured") {
+        const control = await api("/api/server/control").catch(() => null);
+        updatePowerControlWidgets(control);
+        openPowerSetupModal(control);
       }
     } catch (err) {
       toast(err.message, true);

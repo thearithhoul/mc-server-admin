@@ -39,6 +39,16 @@ Open **http://localhost:8080** (or `http://<your-ubuntu-ip>:8080`).
 
 > **Tip for RCON:** Click **Auto-Enable RCON** in the Dashboard or Server Properties tab to set `enable-rcon=true` with a generated `rcon.password`, then restart your host Minecraft server (`sudo systemctl restart minecraft`).
 
+### 3. Enable Start / Stop / Restart from Docker (One-Time Ubuntu Setup)
+
+Because the admin panel runs inside Docker while `minecraft.service` runs natively on Ubuntu `systemd`, run this **one-time command** on your Ubuntu host so the web panel can safely start, stop, and restart the Minecraft server:
+
+```bash
+docker exec minecraft-admin cat /app/scripts/install-ubuntu-control.sh | sudo bash
+```
+
+This auto-detects your mounted Minecraft server directory (or pass `-s -- --dir /opt/minecraft --service minecraft`), installs a locked-down `systemd` path watcher (`minecraft-admin-control.path`) that only allows `start`/`stop`/`restart`, and immediately unlocks the Start/Stop/Restart buttons in the web panel.
+
 ---
 
 ## Local Development (without Docker)

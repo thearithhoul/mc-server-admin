@@ -20,16 +20,39 @@ public sealed partial class ServerControlService
     private readonly MinecraftPathService _paths;
     private readonly RconClientService _rcon;
     private readonly IOptions<AdminOptions> _options;
+    private readonly IWebHostEnvironment _env;
     private readonly SemaphoreSlim _actionLock = new(1, 1);
 
     public ServerControlService(
         MinecraftPathService paths,
         RconClientService rcon,
-        IOptions<AdminOptions> options)
+        IOptions<AdminOptions> options,
+        IWebHostEnvironment env)
     {
         _paths = paths;
         _rcon = rcon;
         _options = options;
+        _env = env;
+    }
+
+    public string GetInstallScriptContent()
+    {
+        var candidates = new[]
+        {
+            Path.Combine(AppContext.BaseDirectory, "scripts", "install-ubuntu-control.sh"),
+            Path.Combine(_env.ContentRootPath, "scripts", "install-ubuntu-control.sh")
+        };
+
+        foreach (var path in candidates)
+        {
+            if (File.Exists(path))
+            {
+                var content = File.ReadAllText(path, Encoding.UTF8);
+                return content.Replace("\r\n", "\n").Replace("\r", "\n");
+            }
+        }
+
+        throw new FileNotFoundException("Ubuntu control bridge installer script was not found in the application bundle.");
     }
 
     public async Task<ServerControlStatusResponse> GetStatusAsync(CancellationToken ct = default)
@@ -157,22 +180,33 @@ public sealed partial class ServerControlService
     private async Task<ServerPowerActionResponse> ExecuteViaControlBridgeAsync(string action, string serviceName, CancellationToken ct)
     {
         var controlDir = _paths.ResolveSafePath(ControlFolderName);
-        Directory.CreateDirectory(controlDir);
-
         var requestId = Guid.NewGuid().ToString("N");
         var cmdPath = Path.Combine(controlDir, "command.json");
         var tmpPath = Path.Combine(controlDir, $"command.{requestId}.tmp");
         var resultPath = Path.Combine(controlDir, "result.json");
 
-        var payload = new ControlCommandFile(
-            requestId,
-            action,
-            serviceName,
-            DateTimeOffset.UtcNow);
+        try
+        {
+            Directory.CreateDirectory(controlDir);
+            var payload = new ControlCommandFile(
+                requestId,
+                action,
+                serviceName,
+                DateTimeOffset.UtcNow);
 
-        var json = JsonSerializer.Serialize(payload, JsonOptions) + "\n";
-        await File.WriteAllTextAsync(tmpPath, json, new UTF8Encoding(false), ct);
-        File.Move(tmpPath, cmdPath, overwrite: true);
+            var json = JsonSerializer.Serialize(payload, JsonOptions) + "\n";
+            await File.WriteAllTextAsync(tmpPath, json, new UTF8Encoding(false), ct);
+            File.Move(tmpPath, cmdPath, overwrite: true);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+        {
+            return new ServerPowerActionResponse(
+                Success: false,
+                Action: action,
+                Method: "systemd-bridge",
+                ServiceState: null,
+                Message: $"Cannot write power command to '{controlDir}': {ex.Message}. Re-run the Ubuntu control bridge installer or check folder permissions.");
+        }
 
         // Wait up to 10 seconds for the systemd path unit to process command.json
         var deadline = DateTimeOffset.UtcNow.AddSeconds(10);

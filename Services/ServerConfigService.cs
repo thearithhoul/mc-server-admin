@@ -67,6 +67,7 @@ public sealed partial class ServerConfigService
             }
 
             File.WriteAllText(path, newContent, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            _paths.MatchRootOwnership(path);
         }
 
         return GetServerProperties();
@@ -141,6 +142,7 @@ public sealed partial class ServerConfigService
             }
 
             File.WriteAllText(jvmPath, content, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            _paths.MatchRootOwnership(jvmPath);
         }
 
         return GetJvmConfig();
@@ -161,6 +163,7 @@ public sealed partial class ServerConfigService
             });
 
             File.WriteAllText(eulaPath, updated, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            _paths.MatchRootOwnership(eulaPath);
         }
 
         return GetJvmConfig();
@@ -219,6 +222,7 @@ public sealed partial class ServerConfigService
         {
             Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
             File.WriteAllText(fullPath, NormalizeLineEndings(request.Content), new UTF8Encoding(false));
+            _paths.MatchRootOwnership(fullPath);
         }
 
         return ReadModConfigFile(request.RelativePath);

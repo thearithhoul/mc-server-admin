@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using Microsoft.Extensions.Options;
 using MinecraftAdmin.Models;
 
 namespace MinecraftAdmin.Services;
@@ -51,10 +52,15 @@ public sealed partial class ServerManagementService
     };
 
     private const int DefaultWorldChunkSizeBytes = 32 * 1024 * 1024; // 32 MB (safe under Cloudflare 100 MB limit)
+    private static readonly StringComparison PathNameComparison = OperatingSystem.IsLinux()
+        ? StringComparison.Ordinal
+        : StringComparison.OrdinalIgnoreCase;
 
     private readonly MinecraftPathService _paths;
     private readonly ServerConfigService _config;
     private readonly RconClientService _rcon;
+    private readonly MinecraftPingService _ping;
+    private readonly IOptions<AdminOptions> _options;
     private readonly object _playersLock = new();
     private readonly ConcurrentDictionary<string, ModMetadataCacheEntry> _modMetaCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly string _worldUploadTempDir = Path.Combine(Path.GetTempPath(), "mc-admin-world-uploads");
@@ -64,11 +70,15 @@ public sealed partial class ServerManagementService
     public ServerManagementService(
         MinecraftPathService paths,
         ServerConfigService config,
-        RconClientService rcon)
+        RconClientService rcon,
+        MinecraftPingService ping,
+        IOptions<AdminOptions> options)
     {
         _paths = paths;
         _config = config;
         _rcon = rcon;
+        _ping = ping;
+        _options = options;
     }
 
     // ==================== PLAYERS ====================
@@ -448,6 +458,7 @@ public sealed partial class ServerManagementService
             await file.CopyToAsync(outStream, ct);
         }
 
+        _paths.MatchRootOwnership(targetPath);
         _modMetaCache.TryRemove(targetPath, out _);
         return BuildModInfo(targetPath, fileName, true);
     }
@@ -503,6 +514,7 @@ public sealed partial class ServerManagementService
                         src.CopyTo(dst);
                     }
 
+                    _paths.MatchRootOwnership(targetPath);
                     _modMetaCache.TryRemove(targetPath, out _);
                     installed.Add(BuildModInfo(targetPath, safeFileName, true));
                 }
@@ -712,7 +724,7 @@ public sealed partial class ServerManagementService
                     continue;
 
                 var hasLevelDat = File.Exists(Path.Combine(dir, "level.dat"));
-                var isActive = name.Equals(activeLevelName, StringComparison.OrdinalIgnoreCase);
+                var isActive = name.Equals(activeLevelName, PathNameComparison);
 
                 if (!hasLevelDat && !isActive)
                     continue;
@@ -896,7 +908,7 @@ public sealed partial class ServerManagementService
             ? lvl.Trim()
             : "world";
 
-        if (cleanName.Equals(activeLevelName, StringComparison.OrdinalIgnoreCase))
+        if (cleanName.Equals(activeLevelName, PathNameComparison))
             throw new InvalidOperationException($"Cannot delete the currently active world '{cleanName}'. Activate another world first.");
 
         var worldDir = _paths.ResolveSafePath(cleanName);
@@ -956,6 +968,23 @@ public sealed partial class ServerManagementService
 
         var worldName = ValidateWorldName(SanitizeWorldNameCandidate(candidateName));
         var targetDir = _paths.ResolveSafePath(worldName);
+
+        var propsBeforeInstall = _config.ReadPropertiesDictionary();
+        var currentActiveBeforeInstall = propsBeforeInstall.TryGetValue("level-name", out var curLvl) && !string.IsNullOrWhiteSpace(curLvl)
+            ? curLvl.Trim()
+            : "world";
+
+        // Prevent overwriting the active world while Minecraft is still running!
+        // On Linux, Directory.Delete succeeds on open files, which leaves Minecraft running the old world in RAM
+        // and overwriting the newly uploaded world when it auto-saves or shuts down.
+        if (Directory.Exists(targetDir) && worldName.Equals(currentActiveBeforeInstall, PathNameComparison))
+        {
+            if (await IsMinecraftServerRunningAsync(propsBeforeInstall, ct))
+            {
+                throw new InvalidOperationException(
+                    $"Cannot replace the currently active world '{worldName}' while the Minecraft server is running. Stop the Minecraft server first, then upload again (or enter a new world folder name and restart afterward).");
+            }
+        }
 
         // 3. Extract archive cleanly into a staging directory inside the server root
         Directory.CreateDirectory(_paths.RootDirectory);
@@ -1043,8 +1072,9 @@ public sealed partial class ServerManagementService
                 }
             }
 
-            // 5. Move staging directory into place
+            // 5. Move staging directory into place and match host directory ownership (e.g. minecraft:minecraft on Ubuntu)
             Directory.Move(stagingDir, targetDir);
+            _paths.MatchRootOwnership(targetDir, recursive: true);
 
             // 6. Activate in server.properties if requested
             var props = _config.ReadPropertiesDictionary();
@@ -1052,7 +1082,7 @@ public sealed partial class ServerManagementService
                 ? lvl.Trim()
                 : "world";
 
-            bool isActive = worldName.Equals(currentActive, StringComparison.OrdinalIgnoreCase);
+            bool isActive = worldName.Equals(currentActive, PathNameComparison);
             if (activate && !isActive)
             {
                 props["level-name"] = worldName;
@@ -1063,7 +1093,7 @@ public sealed partial class ServerManagementService
             var worldInfo = BuildWorldInfo(targetDir, worldName, isActive);
             var msg = $"World '{worldName}' uploaded successfully."
                 + (backupFileName is not null ? $" Previous world backed up to backups/{backupFileName}." : "")
-                + (activate ? " Set as active level-name — restart Minecraft server to load it." : "");
+                + (isActive ? " Active level-name is set — restart the Minecraft server to load this world!" : "");
 
             return new WorldUploadResponse(worldInfo, backupFileName, isActive, msg);
         }
@@ -1408,12 +1438,43 @@ public sealed partial class ServerManagementService
         }
     }
 
+    private async Task<bool> IsMinecraftServerRunningAsync(Dictionary<string, string> props, CancellationToken ct)
+    {
+        try
+        {
+            var host = string.IsNullOrWhiteSpace(_options.Value.ServerHost) ? "127.0.0.1" : _options.Value.ServerHost;
+            var port = _options.Value.ServerPort;
+            if (port <= 0 && props.TryGetValue("server-port", out var sp) && int.TryParse(sp, out var parsedSp))
+                port = parsedSp;
+            if (port <= 0) port = 25565;
+
+            var pingRes = await _ping.PingAsync(host, port, timeoutMs: 1200, ct: ct);
+            if (pingRes.Online)
+                return true;
+
+            var rconSettings = _rcon.ResolveSettings();
+            if (rconSettings.IsConfigured)
+            {
+                var rconRes = await _rcon.ExecuteCommandAsync("list", timeoutMs: 1500, ct: ct);
+                if (rconRes.Success)
+                    return true;
+            }
+        }
+        catch
+        {
+            // Ignore probe failures
+        }
+
+        return false;
+    }
+
     private void WriteJsonList<T>(string fileName, List<T> items)
     {
         var path = _paths.ResolveSafePath(fileName);
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         var json = JsonSerializer.Serialize(items, JsonOptions) + "\n";
         File.WriteAllText(path, json, new UTF8Encoding(false));
+        _paths.MatchRootOwnership(path);
     }
 
     private static string ValidatePlayerName(string name)

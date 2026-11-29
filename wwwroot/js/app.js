@@ -1212,6 +1212,7 @@
       try {
         await api(`/api/worlds/${encodeURIComponent(name)}/activate`, { method: "POST" });
         await loadWorlds();
+        showWorldsRestartBanner(name);
         toast(`Active world set to "${name}". Restart the Minecraft server to load it.`);
       } catch (err) { toast(err.message, true); }
     }));
@@ -1225,6 +1226,16 @@
         toast(`Deleted world "${name}".`);
       } catch (err) { toast(err.message, true); }
     }));
+  }
+
+  function showWorldsRestartBanner(worldName) {
+    const banner = $("#worlds-restart-banner");
+    const text = $("#worlds-restart-text");
+    if (!banner) return;
+    if (text) {
+      text.innerHTML = `World <strong>${escapeHtml(worldName)}</strong> is set as active (<code>level-name</code>). <strong>Restart the Minecraft server</strong> for players to load this world.`;
+    }
+    banner.classList.remove("hidden");
   }
 
   function setWorldProgress(visible, statusText = "", pct = 0) {
@@ -1302,6 +1313,9 @@
       setWorldProgress(true, "Upload complete!", 100);
       $("#world-target-name").value = "";
       toast(result.message);
+      if (result.activated && result.world && result.world.name) {
+        showWorldsRestartBanner(result.world.name);
+      }
       await loadWorlds();
       setTimeout(() => setWorldProgress(false), 1800);
     } catch (err) {

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.Extensions.Options;
 using MinecraftAdmin.Models;
 
@@ -6,6 +7,8 @@ namespace MinecraftAdmin.Services;
 public sealed class MinecraftPathService
 {
     private readonly string _rootDir;
+    private string? _cachedRootOwnerSpec;
+    private bool _ownerLookupAttempted;
 
     public MinecraftPathService(IOptions<AdminOptions> options, IWebHostEnvironment env)
     {
@@ -111,5 +114,93 @@ public sealed class MinecraftPathService
         }
 
         return (null, null);
+    }
+
+    /// <summary>
+    /// On Linux (e.g. Docker running as root against a host /opt/minecraft owned by the 'minecraft' user),
+    /// matches the numeric uid:gid of the server root directory onto newly created files/folders
+    /// so the host Minecraft service always has read/write permission to them.
+    /// </summary>
+    public void MatchRootOwnership(string targetPath, bool recursive = false)
+    {
+        if (!OperatingSystem.IsLinux() || string.IsNullOrWhiteSpace(targetPath))
+            return;
+
+        if (!File.Exists(targetPath) && !Directory.Exists(targetPath))
+            return;
+
+        try
+        {
+            var ownerSpec = GetRootOwnerSpec();
+            if (string.IsNullOrWhiteSpace(ownerSpec) || ownerSpec == "0:0")
+                return;
+
+            using var proc = new Process
+            {
+                StartInfo = new ProcessStartInfo
+                {
+                    FileName = "chown",
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                }
+            };
+
+            if (recursive)
+                proc.StartInfo.ArgumentList.Add("-R");
+            proc.StartInfo.ArgumentList.Add(ownerSpec);
+            proc.StartInfo.ArgumentList.Add(targetPath);
+
+            proc.Start();
+            proc.WaitForExit(recursive ? 60000 : 5000);
+        }
+        catch
+        {
+            // Best-effort; ignore if running unprivileged or chown is unavailable
+        }
+    }
+
+    private string? GetRootOwnerSpec()
+    {
+        if (_ownerLookupAttempted)
+            return _cachedRootOwnerSpec;
+
+        _ownerLookupAttempted = true;
+        if (!Directory.Exists(_rootDir))
+            return null;
+
+        try
+        {
+            using var proc = new Process
+            {
+                StartInfo = new ProcessStartInfo
+                {
+                    FileName = "stat",
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                }
+            };
+            proc.StartInfo.ArgumentList.Add("-c");
+            proc.StartInfo.ArgumentList.Add("%u:%g");
+            proc.StartInfo.ArgumentList.Add(_rootDir);
+
+            proc.Start();
+            var output = proc.StandardOutput.ReadToEnd().Trim();
+            proc.WaitForExit(3000);
+
+            if (proc.ExitCode == 0 && output.Contains(':'))
+            {
+                _cachedRootOwnerSpec = output;
+            }
+        }
+        catch
+        {
+            // Ignore
+        }
+
+        return _cachedRootOwnerSpec;
     }
 }

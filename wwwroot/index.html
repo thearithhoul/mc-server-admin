@@ -398,8 +398,15 @@
             </div>
           </div>
 
+          <div id="worlds-restart-banner" class="alert alert-warning hidden" style="margin-bottom:12px">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+              <span id="worlds-restart-text">Active world changed in <code>server.properties</code>. Restart the Minecraft server to load the new world.</span>
+              <button class="btn btn-warning btn-sm" type="button" data-power-action="restart">&#8635; Restart Server Now</button>
+            </div>
+          </div>
+
           <p class="muted note-bar">
-            Upload a zipped Minecraft world containing <code>level.dat</code> (either at the ZIP root or inside a folder). Large worlds are uploaded automatically in 32 MB chunks so they work through Cloudflare. Stop the Minecraft server before replacing the active world.
+            Upload a zipped Minecraft world containing <code>level.dat</code> (either at the ZIP root or inside a folder). Large worlds are uploaded automatically in 32 MB chunks so they work through Cloudflare. Stop the Minecraft server before replacing the active world, and restart the server after switching worlds.
           </p>
 
           <div class="upload-options-row">

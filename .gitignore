@@ -1,0 +1,31 @@
+# Build results
+bin/
+obj/
+out/
+publish/
+
+# Environment & secrets (keep .env.example)
+.env
+.env.*
+!.env.example
+appsettings.Local.json
+
+# IDE & editor files
+.vs/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.csproj.user
+
+# Logs & temporary files
+*.log
+logs/
+*.tmp
+*.bak
+
+# OS files
+.DS_Store
+Thumbs.db
+Desktop.ini

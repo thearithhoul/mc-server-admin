@@ -1,0 +1,442 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Minecraft Server Admin</title>
+  <link rel="stylesheet" href="/css/app.css" />
+</head>
+<body>
+  <!-- Toast Container -->
+  <div id="toast-container" class="toast-container"></div>
+
+  <!-- Login Overlay -->
+  <div id="login-view" class="login-view hidden">
+    <div class="login-card">
+      <div class="brand-header">
+        <div class="brand-cube" aria-hidden="true"></div>
+        <div>
+          <h1>Minecraft Admin</h1>
+          <p class="muted">NeoForge &amp; Dedicated Server Panel</p>
+        </div>
+      </div>
+
+      <form id="login-form" class="form-stack">
+        <div class="field">
+          <label for="login-username">Username</label>
+          <input id="login-username" type="text" autocomplete="username" value="admin" required />
+        </div>
+        <div class="field">
+          <label for="login-password">Password</label>
+          <input id="login-password" type="password" autocomplete="current-password" placeholder="Enter admin password" required />
+        </div>
+        <div id="login-error" class="alert alert-danger hidden"></div>
+        <button type="submit" class="btn btn-primary btn-full" id="login-submit">Sign In</button>
+      </form>
+
+      <p class="login-hint muted">
+        Configure credentials via <code>ADMIN_USERNAME</code> and <code>ADMIN_PASSWORD</code> in Docker Compose / <code>.env</code>.
+      </p>
+    </div>
+  </div>
+
+  <!-- Main App Shell -->
+  <div id="app-shell" class="app-shell hidden">
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-brand">
+        <div class="brand-cube" aria-hidden="true"></div>
+        <div>
+          <div class="brand-title">MC Admin</div>
+          <div class="brand-sub">.NET + Docker</div>
+        </div>
+      </div>
+
+      <nav class="nav-list" id="nav-list">
+        <button class="nav-item active" data-tab="dashboard">
+          <span class="nav-icon">&#9635;</span> Dashboard
+        </button>
+        <button class="nav-item" data-tab="properties">
+          <span class="nav-icon">&#9881;</span> Server Properties
+        </button>
+        <button class="nav-item" data-tab="jvm">
+          <span class="nav-icon">&#9889;</span> JVM &amp; EULA
+        </button>
+        <button class="nav-item" data-tab="players">
+          <span class="nav-icon">&#9823;</span> Players
+        </button>
+        <button class="nav-item" data-tab="mods">
+          <span class="nav-icon">&#10070;</span> Mods
+        </button>
+        <button class="nav-item" data-tab="configs">
+          <span class="nav-icon">&#9776;</span> Mod Configs
+        </button>
+        <button class="nav-item" data-tab="console">
+          <span class="nav-icon">&gt;_</span> Console &amp; Logs
+        </button>
+        <button class="nav-item" data-tab="backups">
+          <span class="nav-icon">&#128451;</span> Backups
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="live-pill" id="sidebar-status-pill">
+          <span class="dot dot-muted" id="sidebar-status-dot"></span>
+          <span id="sidebar-status-text">Checking...</span>
+        </div>
+        <button class="btn btn-ghost btn-sm btn-full" id="logout-btn">Sign Out</button>
+      </div>
+    </aside>
+
+    <main class="main-content">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="btn btn-ghost btn-sm mobile-menu-btn" id="mobile-menu-btn">&#9776;</button>
+          <h2 id="page-title">Dashboard</h2>
+        </div>
+        <div class="topbar-right">
+          <span class="badge badge-muted" id="topbar-user">admin</span>
+          <button class="btn btn-secondary btn-sm" id="refresh-current-btn">Refresh</button>
+        </div>
+      </header>
+
+      <div id="default-password-banner" class="alert alert-warning banner-inline hidden">
+        <strong>Security Warning:</strong> You are still using the default admin password (<code>changeme123</code>). Set <code>ADMIN_PASSWORD</code> in your <code>.env</code> or <code>docker-compose.yml</code>.
+      </div>
+
+      <!-- TAB: DASHBOARD -->
+      <section id="tab-dashboard" class="tab-panel active">
+        <div id="dashboard-warnings" class="stack-sm"></div>
+
+        <div class="stats-grid">
+          <div class="card stat-card">
+            <div class="stat-label">Server Status</div>
+            <div class="stat-value-row">
+              <span class="dot dot-muted" id="dash-status-dot"></span>
+              <span class="stat-value" id="dash-status-text">--</span>
+            </div>
+            <div class="stat-sub muted" id="dash-status-meta">Checking server ping...</div>
+          </div>
+
+          <div class="card stat-card">
+            <div class="stat-label">Players Online</div>
+            <div class="stat-value" id="dash-players">0 / 0</div>
+            <div class="stat-sub muted" id="dash-version">Version: --</div>
+          </div>
+
+          <div class="card stat-card">
+            <div class="stat-label">RAM Allocation</div>
+            <div class="stat-value" id="dash-ram">--</div>
+            <div class="stat-sub muted" id="dash-gameplay">--</div>
+          </div>
+
+          <div class="card stat-card">
+            <div class="stat-label">Mods &amp; Backups</div>
+            <div class="stat-value" id="dash-mods">--</div>
+            <div class="stat-sub muted" id="dash-storage">--</div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header">
+              <h3>Quick Actions</h3>
+              <span class="badge" id="dash-rcon-badge">RCON: --</span>
+            </div>
+            <div class="quick-actions-grid">
+              <button class="btn btn-secondary" data-quick-cmd="save-all">Save World</button>
+              <button class="btn btn-secondary" data-quick-cmd="whitelist reload">Reload Whitelist</button>
+              <button class="btn btn-primary" id="dash-backup-btn">Create Backup</button>
+              <button class="btn btn-secondary" id="dash-enable-rcon-btn">Auto-Enable RCON</button>
+              <button class="btn btn-danger" id="dash-stop-btn">Graceful Stop</button>
+            </div>
+            <div class="divider"></div>
+            <form id="broadcast-form" class="inline-form">
+              <input id="broadcast-input" type="text" placeholder="Broadcast message to all players (say)..." />
+              <button type="submit" class="btn btn-primary">Send</button>
+            </form>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>Server Overview</h3>
+              <span class="badge badge-muted" id="dash-security-badge">--</span>
+            </div>
+            <dl class="kv-list" id="dash-details-list">
+              <div><dt>Server Path</dt><dd id="dash-dir">--</dd></div>
+              <div><dt>Address</dt><dd id="dash-address">--</dd></div>
+              <div><dt>MOTD</dt><dd id="dash-motd">--</dd></div>
+              <div><dt>EULA</dt><dd id="dash-eula">--</dd></div>
+              <div><dt>Disk Free</dt><dd id="dash-disk">--</dd></div>
+            </dl>
+            <div id="dash-online-players-wrap" class="hidden">
+              <div class="divider"></div>
+              <div class="stat-label">Online Players</div>
+              <div id="dash-online-players" class="chip-list"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: SERVER PROPERTIES -->
+      <section id="tab-properties" class="tab-panel">
+        <div class="card">
+          <div class="toolbar">
+            <div class="toolbar-left">
+              <input id="props-search" type="search" placeholder="Filter properties (e.g. pvp, view-distance, rcon)..." />
+              <div class="segmented">
+                <button class="seg-btn active" data-props-mode="visual">Visual Editor</button>
+                <button class="seg-btn" data-props-mode="raw">Raw File</button>
+              </div>
+            </div>
+            <div class="toolbar-right">
+              <button class="btn btn-secondary" id="props-enable-rcon-btn">Enable RCON</button>
+              <button class="btn btn-primary" id="props-save-btn">Save server.properties</button>
+            </div>
+          </div>
+
+          <p class="muted note-bar">
+            Changes to <code>server.properties</code> are backed up to <code>server.properties.bak</code> automatically. Restart the Minecraft server for changes to take effect.
+          </p>
+
+          <div id="props-visual-container" class="props-sections"></div>
+
+          <div id="props-raw-container" class="hidden">
+            <textarea id="props-raw-editor" class="code-editor" rows="26" spellcheck="false"></textarea>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: JVM & EULA -->
+      <section id="tab-jvm" class="tab-panel">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header">
+              <h3>Memory Allocation (user_jvm_args.txt)</h3>
+              <button class="btn btn-primary btn-sm" id="jvm-save-ram-btn">Save RAM</button>
+            </div>
+            <div class="form-stack">
+              <div class="grid-2">
+                <div class="field">
+                  <label for="jvm-min-ram">Minimum RAM (-Xms)</label>
+                  <input id="jvm-min-ram" type="text" placeholder="e.g. 4G" />
+                </div>
+                <div class="field">
+                  <label for="jvm-max-ram">Maximum RAM (-Xmx)</label>
+                  <input id="jvm-max-ram" type="text" placeholder="e.g. 6G" />
+                </div>
+              </div>
+              <div class="preset-row">
+                <span class="muted">Presets:</span>
+                <button class="btn btn-ghost btn-sm" data-ram-preset="2G,4G">2G – 4G</button>
+                <button class="btn btn-ghost btn-sm" data-ram-preset="4G,6G">4G – 6G</button>
+                <button class="btn btn-ghost btn-sm" data-ram-preset="6G,8G">6G – 8G</button>
+                <button class="btn btn-ghost btn-sm" data-ram-preset="8G,12G">8G – 12G</button>
+              </div>
+              <p class="muted">Existing Aikar / Java 25 G1GC flags in <code>user_jvm_args.txt</code> are preserved when saving RAM values.</p>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>Minecraft EULA (eula.txt)</h3>
+              <span class="badge" id="eula-status-badge">--</span>
+            </div>
+            <p class="muted">
+              Running a dedicated Minecraft server requires accepting Mojang's Minecraft End User License Agreement (<code>eula=true</code>).
+            </p>
+            <label class="toggle-row">
+              <input type="checkbox" id="eula-checkbox" />
+              <span>I accept the Minecraft EULA (<code>eula=true</code>)</span>
+            </label>
+            <div class="mt-md">
+              <button class="btn btn-primary btn-sm" id="eula-save-btn">Save eula.txt</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card mt-md">
+          <div class="card-header">
+            <h3>Raw user_jvm_args.txt Editor</h3>
+            <button class="btn btn-primary btn-sm" id="jvm-save-raw-btn">Save Raw Flags</button>
+          </div>
+          <textarea id="jvm-raw-editor" class="code-editor" rows="16" spellcheck="false"></textarea>
+        </div>
+      </section>
+
+      <!-- TAB: PLAYERS -->
+      <section id="tab-players" class="tab-panel">
+        <div class="card">
+          <div class="toolbar">
+            <div class="segmented" id="player-subtabs">
+              <button class="seg-btn active" data-player-tab="whitelist">Whitelist (<span id="count-whitelist">0</span>)</button>
+              <button class="seg-btn" data-player-tab="ops">Operators (<span id="count-ops">0</span>)</button>
+              <button class="seg-btn" data-player-tab="bans">Banned Players (<span id="count-bans">0</span>)</button>
+              <button class="seg-btn" data-player-tab="banips">Banned IPs (<span id="count-banips">0</span>)</button>
+            </div>
+            <div class="toolbar-right">
+              <span class="badge badge-muted" id="players-mode-badge">--</span>
+            </div>
+          </div>
+
+          <!-- Whitelist Pane -->
+          <div class="player-pane active" id="pane-whitelist">
+            <form id="whitelist-add-form" class="inline-form mb-md">
+              <input id="whitelist-name" type="text" placeholder="Player username..." required />
+              <button type="submit" class="btn btn-primary">Add to Whitelist</button>
+            </form>
+            <div id="whitelist-table"></div>
+          </div>
+
+          <!-- Ops Pane -->
+          <div class="player-pane" id="pane-ops">
+            <form id="ops-add-form" class="inline-form mb-md">
+              <input id="ops-name" type="text" placeholder="Player username..." required />
+              <select id="ops-level">
+                <option value="4" selected>Level 4 (Full Admin)</option>
+                <option value="3">Level 3 (Moderator)</option>
+                <option value="2">Level 2 (Command Blocks)</option>
+                <option value="1">Level 1 (Spawn Bypass)</option>
+              </select>
+              <label class="inline-check">
+                <input type="checkbox" id="ops-bypass" /> Bypass limit
+              </label>
+              <button type="submit" class="btn btn-primary">Add Operator</button>
+            </form>
+            <div id="ops-table"></div>
+          </div>
+
+          <!-- Bans Pane -->
+          <div class="player-pane" id="pane-bans">
+            <form id="bans-add-form" class="inline-form mb-md">
+              <input id="bans-name" type="text" placeholder="Player username..." required />
+              <input id="bans-reason" type="text" placeholder="Reason (optional)" />
+              <button type="submit" class="btn btn-danger">Ban Player</button>
+            </form>
+            <div id="bans-table"></div>
+          </div>
+
+          <!-- Ban IPs Pane -->
+          <div class="player-pane" id="pane-banips">
+            <form id="banips-add-form" class="inline-form mb-md">
+              <input id="banips-ip" type="text" placeholder="IP address (e.g. 203.0.113.5)" required />
+              <input id="banips-reason" type="text" placeholder="Reason (optional)" />
+              <button type="submit" class="btn btn-danger">Ban IP</button>
+            </form>
+            <div id="banips-table"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: MODS -->
+      <section id="tab-mods" class="tab-panel">
+        <div class="card">
+          <div class="toolbar">
+            <div class="toolbar-left">
+              <input id="mods-search" type="search" placeholder="Search installed mods..." />
+            </div>
+            <div class="toolbar-right">
+              <label class="btn btn-primary upload-label">
+                Upload .jar Mod
+                <input id="mod-upload-input" type="file" accept=".jar" hidden />
+              </label>
+            </div>
+          </div>
+
+          <div id="mod-dropzone" class="dropzone">
+            Drag &amp; drop NeoForge <code>.jar</code> mod files here to install into <code>mods/</code> (restart server to load changes).
+          </div>
+
+          <div id="mods-table" class="mt-md"></div>
+        </div>
+      </section>
+
+      <!-- TAB: MOD CONFIGS -->
+      <section id="tab-configs" class="tab-panel">
+        <div class="split-layout">
+          <div class="card split-sidebar">
+            <div class="card-header">
+              <h3>config/ Files</h3>
+            </div>
+            <input id="configs-search" type="search" placeholder="Filter files..." class="mb-sm" />
+            <div id="configs-list" class="file-list"></div>
+          </div>
+          <div class="card split-main">
+            <div class="card-header">
+              <h3 id="config-editor-title">Select a config file</h3>
+              <button class="btn btn-primary btn-sm" id="config-save-btn" disabled>Save File</button>
+            </div>
+            <textarea id="config-editor" class="code-editor" rows="24" spellcheck="false" placeholder="Select a .toml, .json, .cfg, or .properties file from the left..." disabled></textarea>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: CONSOLE & LOGS -->
+      <section id="tab-console" class="tab-panel">
+        <div class="card">
+          <div class="card-header">
+            <h3>RCON Live Console</h3>
+            <span class="badge" id="console-rcon-badge">RCON: --</span>
+          </div>
+          <div class="quick-cmds">
+            <button class="btn btn-ghost btn-sm" data-rcon-preset="list">list</button>
+            <button class="btn btn-ghost btn-sm" data-rcon-preset="neoforge tps">neoforge tps</button>
+            <button class="btn btn-ghost btn-sm" data-rcon-preset="save-all">save-all</button>
+            <button class="btn btn-ghost btn-sm" data-rcon-preset="time set day">time set day</button>
+            <button class="btn btn-ghost btn-sm" data-rcon-preset="weather clear">weather clear</button>
+            <button class="btn btn-ghost btn-sm" data-rcon-preset="whitelist list">whitelist list</button>
+          </div>
+          <div id="rcon-output" class="terminal-box">
+            <div class="term-line muted">Ready. Enter a Minecraft server command below (requires enable-rcon=true in server.properties).</div>
+          </div>
+          <form id="rcon-form" class="inline-form mt-sm">
+            <input id="rcon-input" type="text" placeholder="Enter command (e.g. op Steve, difficulty hard, say Hello!)..." autocomplete="off" />
+            <button type="submit" class="btn btn-primary">Send</button>
+          </form>
+        </div>
+
+        <div class="card mt-md">
+          <div class="toolbar">
+            <div class="toolbar-left">
+              <h3>Server Logs</h3>
+              <select id="logs-file-select"></select>
+              <select id="logs-level-filter">
+                <option value="">All Levels</option>
+                <option value="INFO">INFO</option>
+                <option value="WARN">WARN</option>
+                <option value="ERROR">ERROR</option>
+              </select>
+            </div>
+            <div class="toolbar-right">
+              <label class="inline-check">
+                <input type="checkbox" id="logs-auto-refresh" /> Auto-refresh (5s)
+              </label>
+              <button class="btn btn-secondary btn-sm" id="logs-refresh-btn">Reload Logs</button>
+            </div>
+          </div>
+          <div id="logs-viewer" class="terminal-box logs-box"></div>
+        </div>
+      </section>
+
+      <!-- TAB: BACKUPS -->
+      <section id="tab-backups" class="tab-panel">
+        <div class="card">
+          <div class="toolbar">
+            <div class="toolbar-left">
+              <h3>Server Backups</h3>
+            </div>
+            <div class="toolbar-right">
+              <button class="btn btn-primary" id="create-backup-btn">Create Backup Now</button>
+            </div>
+          </div>
+          <p class="muted note-bar">
+            Backs up <code>world/</code>, <code>mods/</code>, <code>config/</code>, <code>server.properties</code>, <code>user_jvm_args.txt</code>, and player JSON files into <code>backups/</code>. When RCON is connected, runs <code>save-off</code> &amp; <code>save-all flush</code> automatically.
+          </p>
+          <div id="backups-table"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/js/app.js"></script>
+</body>
+</html>

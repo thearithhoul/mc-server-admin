@@ -296,6 +296,55 @@ public sealed partial class ServerManagementService
         return (GetPlayersData(), rconNote);
     }
 
+    public OnlinePlayersResponse BuildOnlinePlayersResponse(ServerStatusResponse status, string source)
+    {
+        var ops = ReadJsonList<OpEntry>("ops.json");
+        var whitelist = ReadJsonList<WhitelistEntry>("whitelist.json");
+
+        var opsByName = ops
+            .Where(o => !string.IsNullOrWhiteSpace(o.Name))
+            .GroupBy(o => o.Name, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+
+        var wlNames = new HashSet<string>(
+            whitelist.Where(w => !string.IsNullOrWhiteSpace(w.Name)).Select(w => w.Name),
+            StringComparer.OrdinalIgnoreCase);
+
+        var players = status.SamplePlayers
+            .OrderBy(p => p.Name, StringComparer.OrdinalIgnoreCase)
+            .Select(p =>
+            {
+                var isOp = opsByName.TryGetValue(p.Name, out var opEntry);
+                var uuid = !string.IsNullOrWhiteSpace(p.Id)
+                    ? p.Id
+                    : (opEntry?.Uuid ?? "");
+
+                return new OnlinePlayerDetail(
+                    p.Name,
+                    uuid,
+                    isOp,
+                    isOp ? opEntry!.Level : null,
+                    wlNames.Contains(p.Name));
+            })
+            .ToList();
+
+        return new OnlinePlayersResponse(
+            status.Online || status.RconConnected,
+            status.OnlinePlayers,
+            status.MaxPlayers,
+            source,
+            status.RconConnected,
+            players);
+    }
+
+    public async Task<RconCommandResponse> KickPlayerAsync(KickPlayerRequest req, CancellationToken ct)
+    {
+        var name = ValidatePlayerName(req.Name);
+        var reason = (req.Reason ?? "").Replace("\r", "").Replace("\n", "").Trim();
+        var cmd = string.IsNullOrWhiteSpace(reason) ? $"kick {name}" : $"kick {name} {reason}";
+        return await _rcon.ExecuteCommandAsync(cmd, timeoutMs: 5000, ct: ct);
+    }
+
     /// <summary>
     /// Computes Minecraft's exact offline-mode UUID v3: MD5("OfflinePlayer:" + username).
     /// </summary>

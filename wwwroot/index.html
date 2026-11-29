@@ -97,6 +97,11 @@
           <h2 id="page-title">Dashboard</h2>
         </div>
         <div class="topbar-right">
+          <div class="power-bar">
+            <button class="btn btn-primary btn-sm" data-power-action="start" title="Start Minecraft server">&#9654; Start</button>
+            <button class="btn btn-warning btn-sm" data-power-action="restart" title="Restart Minecraft server">&#8635; Restart</button>
+            <button class="btn btn-danger btn-sm" data-power-action="stop" title="Stop Minecraft server">&#9632; Stop</button>
+          </div>
           <span class="badge badge-muted" id="topbar-user">admin</span>
           <button class="btn btn-secondary btn-sm" id="refresh-current-btn">Refresh</button>
         </div>
@@ -142,16 +147,27 @@
         <div class="grid-2">
           <div class="card">
             <div class="card-header">
-              <h3>Quick Actions</h3>
-              <span class="badge" id="dash-rcon-badge">RCON: --</span>
+              <h3>Server Power &amp; Quick Actions</h3>
+              <div style="display:flex;gap:6px;flex-wrap:wrap">
+                <span class="badge badge-muted" id="dash-power-badge">Control: --</span>
+                <span class="badge" id="dash-rcon-badge">RCON: --</span>
+              </div>
+            </div>
+            <div class="power-bar-grid">
+              <button class="btn btn-primary" data-power-action="start">&#9654; Start Server</button>
+              <button class="btn btn-warning" data-power-action="restart">&#8635; Restart Server</button>
+              <button class="btn btn-danger" data-power-action="stop">&#9632; Stop Server</button>
+            </div>
+            <div id="power-setup-notice" class="alert alert-warning hidden" style="margin-bottom:12px;font-size:12px">
+              <strong>One-time Ubuntu setup for Start/Restart from Docker:</strong>
+              Run <code>sudo bash scripts/install-ubuntu-control.sh --dir /opt/minecraft --service minecraft</code> on your Ubuntu host. (Stop works via RCON even without it.)
             </div>
             <div class="quick-actions-grid">
               <button class="btn btn-secondary" data-quick-cmd="save-all">Save World</button>
               <button class="btn btn-secondary" data-quick-cmd="whitelist reload">Reload Whitelist</button>
-              <button class="btn btn-primary" id="dash-backup-btn">Create Backup</button>
+              <button class="btn btn-secondary" id="dash-backup-btn">Create Backup</button>
               <button class="btn btn-secondary" id="dash-upload-world-btn">Upload World</button>
               <button class="btn btn-secondary" id="dash-enable-rcon-btn">Auto-Enable RCON</button>
-              <button class="btn btn-danger" id="dash-stop-btn">Graceful Stop</button>
             </div>
             <div class="divider"></div>
             <form id="broadcast-form" class="inline-form">
@@ -172,10 +188,15 @@
               <div><dt>EULA</dt><dd id="dash-eula">--</dd></div>
               <div><dt>Disk Free</dt><dd id="dash-disk">--</dd></div>
             </dl>
-            <div id="dash-online-players-wrap" class="hidden">
+            <div id="dash-online-players-wrap">
               <div class="divider"></div>
-              <div class="stat-label">Online Players</div>
-              <div id="dash-online-players" class="chip-list"></div>
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+                <div class="stat-label">Currently Online Players <span class="badge badge-muted" id="dash-online-count-badge">0 / 0</span></div>
+                <button class="btn btn-ghost btn-sm" id="dash-manage-players-btn">View Players</button>
+              </div>
+              <div id="dash-online-players" class="chip-list">
+                <span class="muted">Checking online players...</span>
+              </div>
             </div>
           </div>
         </div>
@@ -282,7 +303,8 @@
         <div class="card">
           <div class="toolbar">
             <div class="segmented" id="player-subtabs">
-              <button class="seg-btn active" data-player-tab="whitelist">Whitelist (<span id="count-whitelist">0</span>)</button>
+              <button class="seg-btn active" data-player-tab="online">Online Now (<span id="count-online">0</span>)</button>
+              <button class="seg-btn" data-player-tab="whitelist">Whitelist (<span id="count-whitelist">0</span>)</button>
               <button class="seg-btn" data-player-tab="ops">Operators (<span id="count-ops">0</span>)</button>
               <button class="seg-btn" data-player-tab="bans">Banned Players (<span id="count-bans">0</span>)</button>
               <button class="seg-btn" data-player-tab="banips">Banned IPs (<span id="count-banips">0</span>)</button>
@@ -292,8 +314,22 @@
             </div>
           </div>
 
+          <!-- Online Players Pane -->
+          <div class="player-pane active" id="pane-online">
+            <div class="toolbar mb-md" style="margin-bottom:12px">
+              <div class="toolbar-left">
+                <span class="badge badge-muted" id="online-players-count-badge">Online: 0 / 0</span>
+                <span class="badge badge-muted" id="online-players-source-badge">Source: --</span>
+              </div>
+              <div class="toolbar-right">
+                <button class="btn btn-secondary btn-sm" id="refresh-online-players-btn">Refresh Online List</button>
+              </div>
+            </div>
+            <div id="online-players-table"></div>
+          </div>
+
           <!-- Whitelist Pane -->
-          <div class="player-pane active" id="pane-whitelist">
+          <div class="player-pane" id="pane-whitelist">
             <form id="whitelist-add-form" class="inline-form mb-md">
               <input id="whitelist-name" type="text" placeholder="Player username..." required />
               <button type="submit" class="btn btn-primary">Add to Whitelist</button>

@@ -21,6 +21,8 @@ builder.Services.Configure<AdminOptions>(opts =>
     ApplyEnvInt("SESSION_TIMEOUT_HOURS", v => opts.SessionTimeoutHours = v);
     ApplyEnvInt("MAX_MOD_UPLOAD_MB", v => opts.MaxModUploadMb = v);
     ApplyEnvInt("MAX_WORLD_UPLOAD_MB", v => opts.MaxWorldUploadMb = v);
+    ApplyEnv("MC_CONTROL_MODE", v => opts.ControlMode = v);
+    ApplyEnv("MC_SYSTEMD_SERVICE", v => opts.SystemdServiceName = v);
 });
 
 builder.Services.Configure<FormOptions>(options =>
@@ -38,6 +40,7 @@ builder.Services.AddSingleton<MinecraftPingService>();
 builder.Services.AddSingleton<ServerConfigService>();
 builder.Services.AddSingleton<RconClientService>();
 builder.Services.AddSingleton<ServerManagementService>();
+builder.Services.AddSingleton<ServerControlService>();
 builder.Services.AddSingleton<AdminAuthService>();
 
 var app = builder.Build();
@@ -235,6 +238,20 @@ app.MapGet("/api/dashboard", async (
     return Results.Ok(summary);
 });
 
+// ==================== SERVER POWER CONTROL ====================
+
+app.MapGet("/api/server/control", async (ServerControlService control, CancellationToken ct) =>
+    Results.Ok(await control.GetStatusAsync(ct)));
+
+app.MapPost("/api/server/start", async (ServerControlService control, CancellationToken ct) =>
+    Results.Ok(await control.ExecutePowerActionAsync("start", ct)));
+
+app.MapPost("/api/server/stop", async (ServerControlService control, CancellationToken ct) =>
+    Results.Ok(await control.ExecutePowerActionAsync("stop", ct)));
+
+app.MapPost("/api/server/restart", async (ServerControlService control, CancellationToken ct) =>
+    Results.Ok(await control.ExecutePowerActionAsync("restart", ct)));
+
 // ==================== SERVER PROPERTIES & JVM ====================
 
 app.MapGet("/api/properties", (ServerConfigService config) =>
@@ -259,6 +276,21 @@ app.MapPut("/api/eula", (SaveEulaRequest req, ServerConfigService config) =>
 
 app.MapGet("/api/players", (ServerManagementService mgmt) =>
     Results.Ok(mgmt.GetPlayersData()));
+
+app.MapGet("/api/players/online", async (
+    IOptions<AdminOptions> opts,
+    ServerConfigService config,
+    ServerManagementService mgmt,
+    MinecraftPingService ping,
+    RconClientService rcon,
+    CancellationToken ct) =>
+{
+    var (status, source) = await BuildServerStatusWithSourceAsync(opts.Value, config, ping, rcon, ct);
+    return Results.Ok(mgmt.BuildOnlinePlayersResponse(status, source));
+});
+
+app.MapPost("/api/players/kick", async (KickPlayerRequest req, ServerManagementService mgmt, CancellationToken ct) =>
+    Results.Ok(await mgmt.KickPlayerAsync(req, ct)));
 
 app.MapPost("/api/players/whitelist", async (PlayerActionRequest req, ServerManagementService mgmt, CancellationToken ct) =>
 {
@@ -476,6 +508,17 @@ static async Task<ServerStatusResponse> BuildServerStatusAsync(
     RconClientService rcon,
     CancellationToken ct)
 {
+    var (status, _) = await BuildServerStatusWithSourceAsync(opts, config, ping, rcon, ct);
+    return status;
+}
+
+static async Task<(ServerStatusResponse Status, string PlayerListSource)> BuildServerStatusWithSourceAsync(
+    AdminOptions opts,
+    ServerConfigService config,
+    MinecraftPingService ping,
+    RconClientService rcon,
+    CancellationToken ct)
+{
     var props = config.ReadPropertiesDictionary();
     var host = string.IsNullOrWhiteSpace(opts.ServerHost) ? "127.0.0.1" : opts.ServerHost;
     var port = opts.ServerPort;
@@ -488,27 +531,58 @@ static async Task<ServerStatusResponse> BuildServerStatusAsync(
     var rconSettings = rcon.ResolveSettings();
     var pingTask = ping.PingAsync(host, port, timeoutMs: 2000, ct: ct);
     var rconTask = rconSettings.IsConfigured
-        ? rcon.TestConnectionAsync(ct)
-        : Task.FromResult(false);
+        ? rcon.GetOnlinePlayersViaRconAsync(ct)
+        : Task.FromResult(new RconPlayerListResult(false, 0, 0, new List<OnlinePlayerInfo>(), null));
 
     await Task.WhenAll(pingTask, rconTask);
 
     var p = pingTask.Result;
-    return new ServerStatusResponse(
-        p.Online,
+    var r = rconTask.Result;
+
+    List<OnlinePlayerInfo> players;
+    int onlineCount;
+    int maxPlayers;
+    string source;
+
+    if (r.Connected)
+    {
+        players = r.Players;
+        onlineCount = r.OnlineCount;
+        maxPlayers = r.MaxPlayers > 0 ? r.MaxPlayers : p.MaxPlayers;
+        source = "rcon";
+    }
+    else if (p.Online)
+    {
+        players = p.SamplePlayers;
+        onlineCount = p.OnlinePlayers;
+        maxPlayers = p.MaxPlayers;
+        source = "ping";
+    }
+    else
+    {
+        players = new List<OnlinePlayerInfo>();
+        onlineCount = 0;
+        maxPlayers = 0;
+        source = "offline";
+    }
+
+    var status = new ServerStatusResponse(
+        p.Online || r.Connected,
         host,
         port,
         p.LatencyMs,
         p.VersionName,
         p.ProtocolVersion,
-        p.OnlinePlayers,
-        p.MaxPlayers,
+        onlineCount,
+        maxPlayers,
         p.Motd,
-        p.SamplePlayers,
+        players,
         rconSettings.EnabledInProperties,
         rconSettings.IsConfigured,
-        rconTask.Result,
-        p.Online ? null : p.Error);
+        r.Connected,
+        (p.Online || r.Connected) ? null : p.Error);
+
+    return (status, source);
 }
 
 static void ApplyEnv(string key, Action<string> setter)

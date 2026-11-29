@@ -17,6 +17,8 @@ public sealed class AdminOptions
     public int SessionTimeoutHours { get; set; } = 12;
     public int MaxModUploadMb { get; set; } = 100;
     public int MaxWorldUploadMb { get; set; } = 1024;
+    public string ControlMode { get; set; } = "auto";
+    public string SystemdServiceName { get; set; } = "minecraft";
 }
 
 public sealed record LoginRequest(string Username, string Password);
@@ -43,6 +45,25 @@ public sealed record ServerStatusResponse(
     string? PingError);
 
 public sealed record OnlinePlayerInfo(string Name, string Id);
+
+public sealed record OnlinePlayerDetail(
+    string Name,
+    string Uuid,
+    bool IsOp,
+    int? OpLevel,
+    bool IsWhitelisted);
+
+public sealed record OnlinePlayersResponse(
+    bool ServerOnline,
+    int OnlineCount,
+    int MaxPlayers,
+    string Source,
+    bool RconConnected,
+    List<OnlinePlayerDetail> Players);
+
+public sealed record KickPlayerRequest(
+    string Name,
+    string? Reason = null);
 
 public sealed record DashboardSummaryResponse(
     ServerStatusResponse Status,
@@ -266,4 +287,19 @@ public sealed record BackupInfo(
 public sealed record CreateBackupResponse(
     BackupInfo Backup,
     bool UsedRconFlush,
+    string Message);
+
+public sealed record ServerControlStatusResponse(
+    string Mode,
+    string ServiceName,
+    bool Ready,
+    bool BridgeDetected,
+    string? ServiceState,
+    string Message);
+
+public sealed record ServerPowerActionResponse(
+    bool Success,
+    string Action,
+    string Method,
+    string? ServiceState,
     string Message);

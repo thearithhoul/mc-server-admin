@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Net.Sockets;
 using System.Text;
+using System.Text.RegularExpressions;
 using Microsoft.Extensions.Options;
 using MinecraftAdmin.Models;
 
@@ -10,7 +11,7 @@ namespace MinecraftAdmin.Services;
 /// Implements the Source RCON TCP protocol used by Minecraft dedicated servers.
 /// Automatically falls back to rcon.port and rcon.password from server.properties.
 /// </summary>
-public sealed class RconClientService
+public sealed partial class RconClientService
 {
     private const int TypeAuth = 3;
     private const int TypeAuthResponse = 2;
@@ -53,12 +54,69 @@ public sealed class RconClientService
 
     public async Task<bool> TestConnectionAsync(CancellationToken ct = default)
     {
+        var list = await GetOnlinePlayersViaRconAsync(ct);
+        return list.Connected;
+    }
+
+    public async Task<RconPlayerListResult> GetOnlinePlayersViaRconAsync(CancellationToken ct = default)
+    {
         var settings = ResolveSettings();
         if (!settings.IsConfigured)
-            return false;
+            return new RconPlayerListResult(false, 0, 0, new List<OnlinePlayerInfo>(), null);
 
-        var result = await ExecuteCommandAsync("list", timeoutMs: 2500, ct: ct);
-        return result.Success;
+        var result = await ExecuteCommandAsync("list uuids", timeoutMs: 2500, ct: ct);
+        if (!result.Success)
+            return new RconPlayerListResult(false, 0, 0, new List<OnlinePlayerInfo>(), result.Error);
+
+        return ParseListOutput(result.Output);
+    }
+
+    public static RconPlayerListResult ParseListOutput(string rawOutput)
+    {
+        var clean = McFormatRegex().Replace(rawOutput ?? "", "").Trim();
+        int onlineCount = 0;
+        int maxPlayers = 0;
+
+        var countMatch = ListHeaderCountRegex().Match(clean);
+        if (countMatch.Success)
+        {
+            int.TryParse(countMatch.Groups[1].Value, out onlineCount);
+            int.TryParse(countMatch.Groups[2].Value, out maxPlayers);
+        }
+
+        var players = new List<OnlinePlayerInfo>();
+        var colonIdx = clean.IndexOf(':');
+        if (colonIdx >= 0 && colonIdx + 1 < clean.Length)
+        {
+            var namesPart = clean[(colonIdx + 1)..].Trim();
+            if (!string.IsNullOrWhiteSpace(namesPart))
+            {
+                foreach (var rawToken in namesPart.Split(',', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    var token = rawToken.Trim();
+                    if (string.IsNullOrWhiteSpace(token))
+                        continue;
+
+                    var uuidMatch = PlayerWithUuidRegex().Match(token);
+                    if (uuidMatch.Success)
+                    {
+                        var name = uuidMatch.Groups[1].Value.Trim();
+                        var uuid = uuidMatch.Groups[2].Value.Trim();
+                        if (!string.IsNullOrWhiteSpace(name))
+                            players.Add(new OnlinePlayerInfo(name, uuid));
+                    }
+                    else
+                    {
+                        players.Add(new OnlinePlayerInfo(token, ""));
+                    }
+                }
+            }
+        }
+
+        if (onlineCount == 0 && players.Count > 0)
+            onlineCount = players.Count;
+
+        return new RconPlayerListResult(true, onlineCount, maxPlayers, players, null);
     }
 
     public async Task<RconCommandResponse> ExecuteCommandAsync(string command, int timeoutMs = 5000, CancellationToken ct = default)
@@ -191,7 +249,23 @@ public sealed class RconClientService
     }
 
     private sealed record RconPacket(int Id, int Type, string Body);
+
+    [GeneratedRegex(@"\u00A7[0-9a-fk-orA-FK-OR]")]
+    private static partial Regex McFormatRegex();
+
+    [GeneratedRegex(@"(\d+)\s+(?:of a max of|out of maximum|/)\s*(\d+)", RegexOptions.IgnoreCase)]
+    private static partial Regex ListHeaderCountRegex();
+
+    [GeneratedRegex(@"^(.+?)\s*\(([0-9a-fA-F-]{32,36})\)$")]
+    private static partial Regex PlayerWithUuidRegex();
 }
+
+public sealed record RconPlayerListResult(
+    bool Connected,
+    int OnlineCount,
+    int MaxPlayers,
+    List<OnlinePlayerInfo> Players,
+    string? Error);
 
 public sealed record RconConnectionSettings(
     string Host,

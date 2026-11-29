@@ -304,22 +304,39 @@
     $("#console-rcon-badge").textContent = rconBadgeText;
     $("#console-rcon-badge").className = rconBadgeClass;
 
-    const playersWrap = $("#dash-online-players-wrap");
     const playersBox = $("#dash-online-players");
-    if (online && status.samplePlayers && status.samplePlayers.length > 0) {
-      playersWrap.classList.remove("hidden");
+    const onlineCountBadge = $("#dash-online-count-badge");
+    if (onlineCountBadge) {
+      onlineCountBadge.textContent = `${status.onlinePlayers} / ${status.maxPlayers}`;
+      onlineCountBadge.className = online && status.onlinePlayers > 0
+        ? "badge badge-success"
+        : "badge badge-muted";
+    }
+    const tabOnlineCount = $("#count-online");
+    if (tabOnlineCount) {
+      tabOnlineCount.textContent = status.onlinePlayers ?? 0;
+    }
+
+    if (!online) {
+      playersBox.innerHTML = `<span class="muted">Server is offline.</span>`;
+    } else if (status.samplePlayers && status.samplePlayers.length > 0) {
       playersBox.innerHTML = status.samplePlayers
-        .map((p) => `<span class="chip">${escapeHtml(p.name)}</span>`)
+        .map((p) => `<span class="chip" title="${escapeHtml(p.id || p.name)}">${escapeHtml(p.name)}</span>`)
         .join("");
+    } else if (status.onlinePlayers > 0) {
+      playersBox.innerHTML = `<span class="muted">${status.onlinePlayers} player(s) online (enable RCON to view all player names).</span>`;
     } else {
-      playersWrap.classList.add("hidden");
-      playersBox.innerHTML = "";
+      playersBox.innerHTML = `<span class="muted">No players currently online.</span>`;
     }
   }
 
   async function loadDashboard() {
-    const data = await api("/api/dashboard");
+    const [data, control] = await Promise.all([
+      api("/api/dashboard"),
+      api("/api/server/control").catch(() => null)
+    ]);
     updateStatusWidgets(data.status);
+    updatePowerControlWidgets(control);
 
     $("#dash-ram").textContent = `${data.minRam || "?"} – ${data.maxRam || "?"}`;
     $("#dash-gameplay").textContent = `${data.gamemode} • ${data.difficulty}`;
@@ -386,28 +403,75 @@
     });
   });
 
-  $("#dash-stop-btn").addEventListener("click", async () => {
-    if (!confirm("Send graceful 'stop' command via RCON to shut down the Minecraft server?")) return;
+  function updatePowerControlWidgets(control) {
+    const badge = $("#dash-power-badge");
+    const notice = $("#power-setup-notice");
+    if (!badge) return;
+
+    if (!control) {
+      badge.textContent = "Control: --";
+      badge.className = "badge badge-muted";
+      return;
+    }
+
+    if (control.ready) {
+      badge.textContent = control.serviceState
+        ? `Service: ${control.serviceState}`
+        : `Control: Ready`;
+      badge.className = "badge badge-success";
+      if (notice) notice.classList.add("hidden");
+    } else {
+      badge.textContent = "Control: Setup Needed";
+      badge.className = "badge badge-warning";
+      if (notice) notice.classList.remove("hidden");
+    }
+  }
+
+  let fastPollTimer = null;
+  function startFastStatusPolling() {
+    if (fastPollTimer) clearInterval(fastPollTimer);
+    let ticks = 0;
+    fastPollTimer = setInterval(async () => {
+      ticks++;
+      try {
+        const status = await api("/api/status");
+        updateStatusWidgets(status);
+        if (state.activeTab === "players") {
+          await loadOnlinePlayers();
+        }
+      } catch { /* ignore */ }
+      if (ticks >= 10) {
+        clearInterval(fastPollTimer);
+        fastPollTimer = null;
+      }
+    }, 3000);
+  }
+
+  async function triggerPowerAction(action) {
+    if (action === "stop" && !confirm("Stop the Minecraft server? Connected players will be disconnected.")) return;
+    if (action === "restart" && !confirm("Restart the Minecraft server? Connected players will be temporarily disconnected.")) return;
+
+    const buttons = $$("[data-power-action]");
+    buttons.forEach((b) => { b.disabled = true; });
+
     try {
-      await api("/api/rcon/command", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ command: "say Server is shutting down via Admin Panel..." })
-      });
-      const res = await api("/api/rcon/command", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ command: "stop" })
-      });
+      const res = await api(`/api/server/${encodeURIComponent(action)}`, { method: "POST" });
+      toast(res.message || `Server ${action} triggered.`, !res.success);
       if (res.success) {
-        toast("Stop command sent to server.");
-        setTimeout(() => loadDashboard(), 2000);
-      } else {
-        toast(res.error || "Failed to send stop command.", true);
+        startFastStatusPolling();
+        setTimeout(() => {
+          if (state.activeTab === "dashboard") loadDashboard().catch(() => {});
+        }, 2000);
       }
     } catch (err) {
       toast(err.message, true);
+    } finally {
+      buttons.forEach((b) => { b.disabled = false; });
     }
+  }
+
+  $$("[data-power-action]").forEach((btn) => {
+    btn.addEventListener("click", () => triggerPowerAction(btn.dataset.powerAction));
   });
 
   $("#broadcast-form").addEventListener("submit", async (e) => {
@@ -435,6 +499,7 @@
   $("#dash-backup-btn").addEventListener("click", () => triggerBackup());
   $("#dash-upload-world-btn").addEventListener("click", () => switchTab("worlds"));
   $("#dash-manage-mods-btn").addEventListener("click", () => switchTab("mods"));
+  $("#dash-manage-players-btn").addEventListener("click", () => switchTab("players"));
   $("#dash-enable-rcon-btn").addEventListener("click", () => enableRconQuick());
   $("#props-enable-rcon-btn").addEventListener("click", () => enableRconQuick());
 
@@ -663,9 +728,154 @@
   });
 
   async function loadPlayers() {
-    const data = await api("/api/players");
+    const [data, onlineData] = await Promise.all([
+      api("/api/players"),
+      api("/api/players/online")
+    ]);
     renderPlayers(data);
+    renderOnlinePlayers(onlineData);
   }
+
+  async function loadOnlinePlayers() {
+    const onlineData = await api("/api/players/online");
+    renderOnlinePlayers(onlineData);
+  }
+
+  function renderOnlinePlayers(onlineData) {
+    if (!onlineData) return;
+
+    const count = onlineData.onlineCount ?? 0;
+    const max = onlineData.maxPlayers ?? 0;
+    const players = onlineData.players || [];
+
+    $("#count-online").textContent = count;
+
+    const countBadge = $("#online-players-count-badge");
+    countBadge.textContent = `Online: ${count} / ${max}`;
+    countBadge.className = onlineData.serverOnline
+      ? (count > 0 ? "badge badge-success" : "badge badge-info")
+      : "badge badge-danger";
+
+    const srcBadge = $("#online-players-source-badge");
+    if (onlineData.source === "rcon") {
+      srcBadge.textContent = "Source: RCON (Full List)";
+      srcBadge.className = "badge badge-success";
+    } else if (onlineData.source === "ping") {
+      srcBadge.textContent = "Source: Server Ping";
+      srcBadge.className = "badge badge-warning";
+    } else {
+      srcBadge.textContent = "Server Offline";
+      srcBadge.className = "badge badge-muted";
+    }
+
+    const container = $("#online-players-table");
+    if (!onlineData.serverOnline) {
+      container.innerHTML = `<div class="empty-state">Minecraft server is currently offline or unreachable.</div>`;
+      return;
+    }
+
+    if (players.length === 0) {
+      container.innerHTML = count > 0
+        ? `<div class="empty-state">${count} player(s) are online, but player names are hidden in Server Ping. Enable RCON to display the full live player list.</div>`
+        : `<div class="empty-state">No players are currently online (0 / ${max}).</div>`;
+      return;
+    }
+
+    container.innerHTML = `<table class="data-table">
+      <thead><tr><th>Player</th><th>UUID</th><th>Roles</th><th></th></tr></thead>
+      <tbody>
+        ${players.map((p) => {
+          const roles = [
+            p.isOp ? `<span class="badge badge-success">OP Lv.${p.opLevel ?? 4}</span>` : "",
+            p.isWhitelisted ? `<span class="badge badge-info">Whitelisted</span>` : ""
+          ].filter(Boolean).join(" ") || `<span class="muted">Player</span>`;
+
+          return `
+            <tr>
+              <td>
+                <div style="display:flex;align-items:center;gap:8px">
+                  <span class="dot dot-online"></span>
+                  <strong>${escapeHtml(p.name)}</strong>
+                </div>
+              </td>
+              <td>${p.uuid ? `<code>${escapeHtml(p.uuid)}</code>` : `<span class="muted">--</span>`}</td>
+              <td>${roles}</td>
+              <td class="table-actions">
+                ${onlineData.rconConnected
+                  ? `<button class="btn btn-secondary btn-sm" data-kick-online="${escapeHtml(p.name)}">Kick</button>`
+                  : ""}
+                ${p.isOp
+                  ? `<button class="btn btn-secondary btn-sm" data-deop-online="${escapeHtml(p.name)}">Deop</button>`
+                  : `<button class="btn btn-secondary btn-sm" data-op-online="${escapeHtml(p.name)}">Make OP</button>`}
+                <button class="btn btn-danger btn-sm" data-ban-online="${escapeHtml(p.name)}">Ban</button>
+              </td>
+            </tr>`;
+        }).join("")}
+      </tbody>
+    </table>`;
+
+    $$("[data-kick-online]").forEach((b) => b.addEventListener("click", async () => {
+      const name = b.dataset.kickOnline;
+      const reason = prompt(`Kick "${name}" from the server?\nOptional reason:`, "Kicked by an administrator");
+      if (reason === null) return;
+      try {
+        const res = await api("/api/players/kick", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name, reason })
+        });
+        if (res.success) {
+          toast(`Kicked ${name}.`);
+          setTimeout(() => loadOnlinePlayers().catch(() => {}), 600);
+        } else {
+          toast(res.error || "Kick failed.", true);
+        }
+      } catch (err) { toast(err.message, true); }
+    }));
+
+    $$("[data-op-online]").forEach((b) => b.addEventListener("click", async () => {
+      const name = b.dataset.opOnline;
+      if (!confirm(`Grant Operator (Level 4) to "${name}"?`)) return;
+      try {
+        await api("/api/players/ops", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name, level: 4, bypassesPlayerLimit: false })
+        });
+        await loadPlayers();
+        toast(`Granted OP to ${name}.`);
+      } catch (err) { toast(err.message, true); }
+    }));
+
+    $$("[data-deop-online]").forEach((b) => b.addEventListener("click", async () => {
+      const name = b.dataset.deopOnline;
+      if (!confirm(`Remove Operator from "${name}"?`)) return;
+      try {
+        await api(`/api/players/ops/${encodeURIComponent(name)}`, { method: "DELETE" });
+        await loadPlayers();
+        toast(`Removed OP from ${name}.`);
+      } catch (err) { toast(err.message, true); }
+    }));
+
+    $$("[data-ban-online]").forEach((b) => b.addEventListener("click", async () => {
+      const name = b.dataset.banOnline;
+      const reason = prompt(`Ban "${name}" from the server?\nOptional reason:`, "Banned by an operator.");
+      if (reason === null) return;
+      try {
+        await api("/api/players/bans", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name, reason: reason || null })
+        });
+        await loadPlayers();
+        toast(`Banned ${name}.`);
+      } catch (err) { toast(err.message, true); }
+    }));
+  }
+
+  $("#refresh-online-players-btn").addEventListener("click", () => {
+    loadOnlinePlayers().catch((err) => toast(err.message, true));
+  });
 
   function renderPlayers(data) {
     $("#count-whitelist").textContent = data.whitelist.length;
@@ -1410,6 +1620,9 @@
       try {
         const status = await api("/api/status");
         updateStatusWidgets(status);
+        if (state.activeTab === "players") {
+          await loadOnlinePlayers();
+        }
       } catch { /* ignore background poll error */ }
     }, 15000);
   }
@@ -1417,8 +1630,10 @@
   function stopTimers() {
     if (state.statusTimer) clearInterval(state.statusTimer);
     if (state.logsTimer) clearInterval(state.logsTimer);
+    if (fastPollTimer) clearInterval(fastPollTimer);
     state.statusTimer = null;
     state.logsTimer = null;
+    fastPollTimer = null;
   }
 
   // Boot
